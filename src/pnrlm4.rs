@@ -140,7 +140,8 @@ impl WeightBuf {
         if let Some(raw16) = st.get_raw_f16(name, shape)? {
             Ok(Self::F16(raw16.to_vec()))
         } else {
-            Ok(Self::F32(st.require(name, shape)?.to_vec()))
+            let f32s = st.require(name, shape)?;
+            Ok(Self::F16(crate::safetensors::f32_slice_to_f16(f32s)))
         }
     }
 
@@ -474,40 +475,49 @@ impl Pnrlm4Model {
         let mut shift_acc = 0.0f32;
 
         for (step_i, &px) in probe_px.iter().enumerate() {
-            if let (Some(ref gla_cfg), Some(ref persist_gla)) = (&self.gla_adapter, &persistent_state.gla) {
-                let x_base = self.forward_hidden_opts(
-                    self.embed_pixel(px),
-                    &mut base_only_st,
-                    0.0,
-                    1,
-                    0,
-                    true,
-                    false,
-                );
-                let mut h0 = [0.0f32; E];
-                rms_norm_256(&x_base, &self.nf, &mut h0);
-                let b0 = &gla_cfg.blocks[0];
-                let mut ln_m = [0.0f32; E];
-                layer_norm_256(&h0, &b0.norm_mix_w, &b0.norm_mix_b, &mut ln_m);
-                let mut qkvg = [0.0f32; 4 * E];
-                b0.qkvg_w.matvec(4 * E, E, &ln_m, &mut qkvg);
-                let s_l0 = &persist_gla.blocks[0].s_mat;
-                for hd in 0..NH {
-                    let off = hd * HD;
-                    let mut q_h = [0.0f32; HD];
-                    for i in 0..HD {
-                        q_h[i] = silu(qkvg[off + i]);
-                    }
-                    let mut out_sq = 0.0f32;
-                    for j in 0..HD {
-                        let mut acc = 0.0f32;
-                        for i in 0..HD {
-                            acc += q_h[i] * s_l0[hd][i * HD + j];
+            if let Some(ref persist_gla) = persistent_state.gla {
+                if !persist_gla.blocks.is_empty() {
+                    let x_base = self.forward_hidden_opts(
+                        self.embed_pixel(px),
+                        &mut base_only_st,
+                        0.0,
+                        1,
+                        0,
+                        true,
+                        false,
+                    );
+                    let mut h0 = [0.0f32; E];
+                    rms_norm_256(&x_base, &self.nf, &mut h0);
+                    let mut q_full = [0.0f32; E];
+                    if let Some(ref gla_cfg) = self.gla_adapter {
+                        let b0 = &gla_cfg.blocks[0];
+                        let mut ln_m = [0.0f32; E];
+                        layer_norm_256(&h0, &b0.norm_mix_w, &b0.norm_mix_b, &mut ln_m);
+                        let mut qkvg = [0.0f32; 4 * E];
+                        b0.qkvg_w.matvec(4 * E, E, &ln_m, &mut qkvg);
+                        for d in 0..E {
+                            q_full[d] = silu(qkvg[d]);
                         }
-                        out_sq += acc * acc;
+                    } else {
+                        for d in 0..E {
+                            q_full[d] = silu(h0[d]);
+                        }
                     }
-                    gla_readout_energy += (out_sq / (HD as f32)).sqrt();
-                    gla_probes += 1;
+                    let s_l0 = &persist_gla.blocks[0].s_mat;
+                    for hd in 0..NH {
+                        let off = hd * HD;
+                        let q_h = &q_full[off..off + HD];
+                        let mut out_sq = 0.0f32;
+                        for j in 0..HD {
+                            let mut acc = 0.0f32;
+                            for i in 0..HD {
+                                acc += q_h[i] * s_l0[hd][i * HD + j];
+                            }
+                            out_sq += acc * acc;
+                        }
+                        gla_readout_energy += (out_sq / (HD as f32)).sqrt();
+                        gla_probes += 1;
+                    }
                 }
             }
 
@@ -1116,14 +1126,14 @@ impl Pnrlm4Model {
         (ent, best_b as u8)
     }
 
-    /// Extracts unit-normalized native `(k_act, v_act)` vectors (`[[f32; 32]; 8]`) in
-    /// `MiniDoraGLACommModel`'s Layer-0 `qkvg` subspace (`F16C + AVX2` accelerated on FP16 weights).
+    /// Extracts unit-normalized 8-head `32`-dim `(k_act, v_act)` vectors across **both**
+    /// architectures:
+    /// - `8.17M` (`MiniDoraGLACommModel`): Layer-0 `qkvg_w` projection (`F16C + AVX2`).
+    /// - `3.42M` (`PNRLM4ForByteRGB`): Native 8-head `32`-dim `SiLU(RMSNorm(x))` & top recurrent state.
     pub fn extract_native_gla_kv_profile(
         &self,
         pixels: &[[u8; 3]],
     ) -> Option<([[f32; HD]; NH], [[f32; HD]; NH])> {
-        let gla = self.gla_adapter.as_ref()?;
-        let b0 = gla.blocks.first()?;
         if pixels.is_empty() {
             return None;
         }
@@ -1131,21 +1141,51 @@ impl Pnrlm4Model {
         let mut k_acc = [[0.0f32; HD]; NH];
         let mut v_acc = [[0.0f32; HD]; NH];
 
-        for &px in pixels.iter().take(16) {
-            let x_base =
-                self.forward_hidden_opts(self.embed_pixel(px), &mut base_st, 0.0, 1, 0, true, false);
-            let mut h0 = [0.0f32; E];
-            rms_norm_256(&x_base, &self.nf, &mut h0);
-            let mut ln_m = [0.0f32; E];
-            layer_norm_256(&h0, &b0.norm_mix_w, &b0.norm_mix_b, &mut ln_m);
-            let mut qkvg = [0.0f32; 4 * E];
-            b0.qkvg_w.matvec(4 * E, E, &ln_m, &mut qkvg);
+        if let Some(b0) = self.gla_adapter.as_ref().and_then(|g| g.blocks.first()) {
+            for &px in pixels.iter().take(16) {
+                let x_base = self.forward_hidden_opts(
+                    self.embed_pixel(px),
+                    &mut base_st,
+                    0.0,
+                    1,
+                    0,
+                    true,
+                    false,
+                );
+                let mut h0 = [0.0f32; E];
+                rms_norm_256(&x_base, &self.nf, &mut h0);
+                let mut ln_m = [0.0f32; E];
+                layer_norm_256(&h0, &b0.norm_mix_w, &b0.norm_mix_b, &mut ln_m);
+                let mut qkvg = [0.0f32; 4 * E];
+                b0.qkvg_w.matvec(4 * E, E, &ln_m, &mut qkvg);
 
-            for hd in 0..NH {
-                let off = hd * HD;
-                for i in 0..HD {
-                    k_acc[hd][i] += silu(qkvg[E + off + i]);
-                    v_acc[hd][i] += qkvg[2 * E + off + i];
+                for hd in 0..NH {
+                    let off = hd * HD;
+                    for i in 0..HD {
+                        k_acc[hd][i] += silu(qkvg[E + off + i]);
+                        v_acc[hd][i] += qkvg[2 * E + off + i];
+                    }
+                }
+            }
+        } else {
+            for &px in pixels.iter().take(16) {
+                let x_base = self.forward_hidden_opts(
+                    self.embed_pixel(px),
+                    &mut base_st,
+                    0.0,
+                    1,
+                    0,
+                    true,
+                    false,
+                );
+                let mut h0 = [0.0f32; E];
+                rms_norm_256(&x_base, &self.nf, &mut h0);
+                for hd in 0..NH {
+                    let off = hd * HD;
+                    for i in 0..HD {
+                        k_acc[hd][i] += silu(h0[off + i]);
+                        v_acc[hd][i] += base_st.layers[NL - 1][off + i];
+                    }
                 }
             }
         }
@@ -1157,8 +1197,11 @@ impl Pnrlm4Model {
         Some((k_acc, v_acc))
     }
 
-    /// Directly injects a router-weighted associative outer product `beta * k_h * v_h^T`
-    /// into `state.gla`'s 8-head `32x32` GLA fast-weight matrices (`MiniDoraGLACommModel`).
+    /// Directly injects an associative outer product `beta * k_h * v_h^T` into `state.gla`'s
+    /// 8-head `32x32` fast-weight matrices:
+    /// - On `8.17M` (`MiniDoraGLACommModel`), populates all `n_af` GLA adapter layers.
+    /// - On `3.42M` (`PNRLM4ForByteRGB`), lazily attaches a zero-parameter 1-block (`32 KiB`)
+    ///   **Babelea Virtual GLA Associative KV Bank** without altering frozen `PNRLM4` forward math.
     pub fn inject_gla_kv_outer_product(
         &self,
         state: &mut AgentState,
@@ -1166,23 +1209,21 @@ impl Pnrlm4Model {
         val: &[[f32; HD]; NH],
         beta: f32,
     ) {
-        let Some(ref gla) = self.gla_adapter else {
-            return;
-        };
         if beta == 0.0 {
             return;
         }
-        let n_af = gla.blocks.len();
+        let n_af = self
+            .gla_adapter
+            .as_ref()
+            .map_or(1, |g| g.blocks.len().max(1));
         let dst = state
             .gla
             .get_or_insert_with(|| Box::new(GlaAgentState::with_layers(n_af)));
-        for (l_af, blk_st) in dst.blocks.iter_mut().enumerate().take(n_af) {
-            let _rw = gla.router_weights.get(l_af).copied().unwrap_or(0.25);
-            let scale = beta;
+        for blk_st in dst.blocks.iter_mut().take(n_af) {
             for hd in 0..NH {
                 let s_head = &mut blk_st.s_mat[hd];
                 for i in 0..HD {
-                    let ki = scale * key[hd][i];
+                    let ki = beta * key[hd][i];
                     let row_off = i * HD;
                     for j in 0..HD {
                         s_head[row_off + j] += ki * val[hd][j];
@@ -1192,25 +1233,56 @@ impl Pnrlm4Model {
         }
     }
 
-    /// Probes router-weighted read-only bilinear GLA associative binding `<k_h^T S_h, v_h>`
-    /// in the zero-mean subspace orthogonal to `SiLU`'s positive-orthant anisotropy cone.
+    /// Accumulates a causal Virtual GLA outer-product trace into `state.gla` when running on
+    /// `3.42M` (`PNRLM4ForByteRGB`), enabling `.bswarm` specialist GLA readout probing on `3.42M`.
+    pub fn accumulate_virtual_gla_trace(&self, pixels: &[[u8; 3]], state: &mut AgentState) {
+        if self.gla_adapter.is_some() || pixels.is_empty() {
+            return;
+        }
+        if let Some((k_prof, v_prof)) = self.extract_native_gla_kv_profile(pixels) {
+            let dst = state
+                .gla
+                .get_or_insert_with(|| Box::new(GlaAgentState::with_layers(1)));
+            let s_mats = &mut dst.blocks[0].s_mat;
+            for hd in 0..NH {
+                for i in 0..HD {
+                    let ki = 0.40 * k_prof[hd][i];
+                    let row_off = i * HD;
+                    for j in 0..HD {
+                        s_mats[hd][row_off + j] =
+                            0.985 * s_mats[hd][row_off + j] + ki * v_prof[hd][j];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Probes read-only bilinear GLA associative binding `<k_h^T S_h, v_h>` across **both**
+    /// `8.17M` native GLA states and `3.42M` Babelea Virtual GLA Sidecar states.
     pub fn probe_gla_kv_binding(
         &self,
         state: &AgentState,
         key: &[[f32; HD]; NH],
         val: &[[f32; HD]; NH],
     ) -> f32 {
-        let (Some(ref gla), Some(ref st_gla)) = (&self.gla_adapter, &state.gla) else {
+        let Some(ref st_gla) = state.gla else {
             return 0.0;
         };
-        let n_af = gla.blocks.len().min(st_gla.blocks.len());
+        let n_af = self
+            .gla_adapter
+            .as_ref()
+            .map_or(st_gla.blocks.len(), |g| g.blocks.len().min(st_gla.blocks.len()));
         if n_af == 0 {
             return 0.0;
         }
         let mut weighted_sum = 0.0f32;
         let mut w_total = 0.0f32;
         for l_af in 0..n_af {
-            let rw = gla.router_weights.get(l_af).copied().unwrap_or(0.25);
+            let rw = self
+                .gla_adapter
+                .as_ref()
+                .and_then(|g| g.router_weights.get(l_af).copied())
+                .unwrap_or(1.0);
             let scale = rw.max(0.08);
             let s_mats = &st_gla.blocks[l_af].s_mat;
             let mut layer_bind = 0.0f32;

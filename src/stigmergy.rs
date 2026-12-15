@@ -353,6 +353,7 @@ impl PersistentSwarmPod {
             if let Some(idx) = sp_idx {
                 let px = pack_aligned_rgb3(&format!("\n{}", slot.text));
                 model.encode_pixels_unscaled(&px, &mut self.specialists[idx].state, 0.0, 1, idx);
+                model.accumulate_virtual_gla_trace(&px, &mut self.specialists[idx].state);
                 self.specialists[idx].slots.push(slot);
                 updated_agents += 1;
             } else {
@@ -980,6 +981,7 @@ fn burn_in_specialist_state(model: &Pnrlm4Model, sp: &mut SpecialistAgent) {
     for sl in &sp.slots {
         let px = pack_aligned_rgb3(&format!("\n{}", sl.text));
         model.encode_pixels_unscaled(&px, &mut state, 0.0, 1, sp.agent_id);
+        model.accumulate_virtual_gla_trace(&px, &mut state);
     }
     sp.state = state;
 }

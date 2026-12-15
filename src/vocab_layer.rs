@@ -922,13 +922,10 @@ impl BabeleaVocabLayer {
                             .find(|&(s_i, b_st, _, v)| {
                                 v == vid
                                     && engram.slots.get(s_i).map_or(false, |sl| {
+                                        let px_idx = b_st / 3;
                                         sl.weight >= 0.15
-                                            && sl
-                                                .credits
-                                                .get(b_st / 3)
-                                                .copied()
-                                                .unwrap_or(0.0)
-                                                > 0.5
+                                            && sl.credits.get(px_idx).copied().unwrap_or(0.0) > 0.5
+                                            && sl.credits[..px_idx].iter().all(|&c| c <= 0.01)
                                     })
                             })
                             .map(|(s_i, b_st, b_en, _)| (s_i, b_st, b_en));
@@ -1821,6 +1818,129 @@ ChronoShardの接続ポート番号は19090番です。";
             assert!(
                 exact_total >= 77,
                 "expected >= 77/78 exact matches across all 3 QA benchmarks, got {exact_total}/78"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_real_3m_b2ff79a2_virtual_gla_f16c_and_all_78_qa_benchmarks() {
+        let wp = PathBuf::from("../model_3m_b2ff79a2.safetensors");
+        if !wp.exists() {
+            return;
+        }
+
+        let st = SafeTensors::load(&wp).expect("load upstream 3.42M b2ff79a2 safetensors");
+        let model = Pnrlm4Model::from_safetensors(&st).expect("parse PNRLM4ForByteRGB 3.42M");
+        assert_eq!(model.arch_name(), "PNRLM4ForByteRGB");
+        assert_eq!(model.param_count(), 3_420_160);
+        assert!(
+            model.uses_native_f16(),
+            "3.42M linear blocks must pack into WeightBuf::F16 for F16C+AVX2 execution"
+        );
+        let ram_mib = (model.runtime_weight_bytes() as f64) / (1024.0 * 1024.0);
+        println!("3.42M b2ff79a2 runtime weights: {ram_mib:.2} MiB (native_f16c=true)");
+        assert!(ram_mib < 8.0, "expected < 8.0 MiB L3-resident weights, got {ram_mib:.2} MiB");
+
+        let tmp = std::env::temp_dir().join(format!("babelea_3m_vgla_{}", std::process::id()));
+        let mem_dir = tmp.join("mem");
+        let bvocab_path = tmp.join("domain_3m.bvocab");
+        let _ = fs::remove_dir_all(&tmp);
+
+        let corpus = "\
+決済基盤のプライマリストレージはAegisDBです。
+分析パイプラインの分散エンジンはChronoShardです。
+AegisDBの接続ポート番号は15432番です。
+ChronoShardの接続ポート番号は19090番です。";
+        ingest_raw_text_to_repo(
+            &mem_dir,
+            corpus,
+            &IngestOptions {
+                today_iso: "2026-12-15".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let extra = vec![
+            "AegisDB=対象の|決済プライマリストレージ".to_string(),
+            "ChronoShard=対象の|分析分散エンジン".to_string(),
+        ];
+        let layer = BabeleaVocabLayer::build_from_repo(&model, &mem_dir, &extra, 0.05).unwrap();
+        layer.save_bvocab(&bvocab_path).unwrap();
+        let loaded = BabeleaVocabLayer::load_bvocab(&bvocab_path).unwrap();
+
+        let id_aegis = loaded.lookup_id("AegisDB").unwrap();
+        let id_chrono = loaded.lookup_id("ChronoShard").unwrap();
+
+        // Verify Babelea 8x32x32 Virtual GLA Associative KV Bank operates on 3.42M!
+        let mut st_oov = AgentState::new();
+        let (_, matched) =
+            loaded.encode_text_vocab_aware(&model, "対象のAegisDB", &mut st_oov, 0.0, 1, 0);
+        assert_eq!(matched, vec![id_aegis]);
+        assert!(st_oov.gla.is_some(), "Virtual GLA sidecar must attach on 3.42M");
+
+        let e_aegis = loaded.mean_gla_energy(&model, &st_oov, &[id_aegis]);
+        let e_chrono = loaded.mean_gla_energy(&model, &st_oov, &[id_chrono]);
+        println!("3.42M Virtual GLA Bilinear Binding: AegisDB={e_aegis:.4} vs ChronoShard={e_chrono:.4}");
+        assert!(
+            e_aegis > 0.35 && e_aegis > e_chrono * 5.0,
+            "3.42M Virtual GLA must isolate AegisDB ({e_aegis}) >> ChronoShard ({e_chrono})"
+        );
+
+        let entries = load_memory_repo(&mem_dir).unwrap();
+        let engine = SwarmEngine::new(&model, None).with_vocab_layer(Some(&loaded));
+        let exo = MinidoraExoskeleton::new_hybrid(&engine, MinidoraTuningProfile::default());
+        let cfg = SwarmConfig::default();
+
+        let q_jump = "決済基盤のプライマリストレージは何ですか？";
+        let inj_j = inject_within_budget(&entries, q_jump, 100, Some("2026-12-15"), None);
+        let (core_p, ev_slots) = inj_j.to_grounded_evidence_slots(8);
+        let (engram_ans, jumps) =
+            loaded.generate_grounded_vocab_jump(&engine, &core_p, &ev_slots, q_jump, &cfg, 11.0);
+        println!("3.42M b2ff79a2 Copy-Jump Engram (jumps={jumps}): {engram_ans}");
+        assert_eq!(engram_ans, "決済基盤のプライマリストレージはAegisDBです。");
+
+        let mut exact_total = 0usize;
+        let mut case_total = 0usize;
+        for suite in [
+            "examples/sample_qa_bench.jsonl",
+            "examples/hard_qa_bench.jsonl",
+            "examples/hard_qa_bench_v2.jsonl",
+        ] {
+            let p_s = Path::new(suite);
+            if !p_s.exists() {
+                continue;
+            }
+            let cases = load_qa_bench_jsonl(p_s).unwrap();
+            let mut suite_exact = 0usize;
+            for c in &cases {
+                let conf = if c.pack.trim().is_empty() {
+                    "insufficient"
+                } else {
+                    "high"
+                };
+                let out = exo.answer_raw_pack(&c.query, &c.pack, conf, 100, &cfg);
+                let f1 = if c.expect_abstain {
+                    if out.gated { 1.0 } else { 0.0 }
+                } else if out.gated {
+                    0.0
+                } else {
+                    grounded_answer_f1(&out.answer, &c.gold_answer)
+                };
+                if (f1 - 1.0).abs() < 1e-5 {
+                    suite_exact += 1;
+                }
+            }
+            println!("3.42M b2ff79a2 (F16C + Virtual GLA) {suite}: {suite_exact}/{} exact", cases.len());
+            exact_total += suite_exact;
+            case_total += cases.len();
+        }
+        if case_total == 78 {
+            assert!(
+                exact_total >= 77,
+                "expected >= 77/78 exact on 3.42M b2ff79a2, got {exact_total}/78"
             );
         }
 

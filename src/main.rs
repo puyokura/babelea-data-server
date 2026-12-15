@@ -1,4 +1,4 @@
-//! `babelea-minidora` CLI (`v0.8.0`) — Hybrid `Exoskeleton × Engram` Grounded Reader,
+//! `babelea-minidora` CLI (`v0.8.1`) — Hybrid `Exoskeleton × Engram` Grounded Reader,
 //! Write-Time Deterministic `ingest` Memory/Codebase Distiller, Persistent `.bswarm` Stigmergy,
 //! & Arbitrary-$N$ Swarm Engine (`N = 1 .. ∞`) for 100% frozen `summerAIO/minidora`.
 
@@ -932,7 +932,7 @@ fn main() {
             model.arch_name().to_string()
         };
         println!(
-            "file: {} ({:.2} MiB on-disk)\narchitecture: {}\ntensors: {} ({})\ntotal_params: {} (runtime weights={:.2} MiB, native_f16c={}, 100% frozen)\nagent_state: {} KiB/agent F32 ({} KiB/agent in .bswarm FP16)\nslow_channels (a >= {:.2}): {}/1024 dims",
+            "file: {} ({:.2} MiB on-disk)\narchitecture: {}\ntensors: {} ({})\ntotal_params: {} (runtime weights={:.2} MiB, native_f16c={}, 100% frozen)\nagent_state: {} KiB/agent base F32 ({} KiB/agent .bswarm FP16, +32 KiB lazy Virtual GLA on 3.42M)\nslow_channels (a >= {:.2}): {}/1024 dims",
             w_path.display(),
             disk_mib,
             arch,

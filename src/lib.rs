@@ -1,4 +1,4 @@
-//! `babelea-minidora` (`v0.8.0`): Zero-dependency Rust Minidora-dedicated deterministic
+//! `babelea-minidora` (`v0.8.1`): Zero-dependency Rust Minidora-dedicated deterministic
 //! Exoskeleton, Attention-Free Byte-RGB Engram Copy-Pointer, & Arbitrary-$N$ Swarm Reader
 //! (`N = 1 .. ∞`) powered by a built-in **Neveremem 100-token deterministic memory engine**
 //! for 100% frozen `summerAIO/minidora` (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
