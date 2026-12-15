@@ -13,8 +13,8 @@ use babelea_minidora::dataset_server::{
 };
 use babelea_minidora::engram::{build_aligned_assistant_prompt_for_model, DEFAULT_COPY_BOOST};
 use babelea_minidora::exoskeleton::{
-    load_qa_bench_jsonl, tune_exoskeleton_profile, MinidoraExoskeleton, MinidoraTuningProfile,
-    SlotRole,
+    load_qa_bench_jsonl, tune_exoskeleton_profile, ExoskeletonOutput, MinidoraExoskeleton,
+    MinidoraTuningProfile, SlotRole,
 };
 use babelea_minidora::l1_cache::{
     merge_four_layers_within_budget, CachedChunkMeta, L1CacheSnapshot,
@@ -25,10 +25,12 @@ use babelea_minidora::neveremem::{
     DEFAULT_NEVEREMEM_BUDGET,
 };
 use babelea_minidora::pnrlm4::{Pnrlm4Block, Pnrlm4Model, WeightBuf, E, HD, MF, NH, NL, RK, V};
-use babelea_minidora::receiver::{KnowledgeSource, ReceiverConfig, RepresentativeReceiver};
+use babelea_minidora::receiver::{
+    KnowledgeSource, ReceiverConfig, RemoteFallbackReason, RepresentativeReceiver,
+};
 use babelea_minidora::repack::{RepackConfig, RepackController};
 use babelea_minidora::safetensors::SafeTensors;
-use babelea_minidora::stigmergy::PersistentSwarmPod;
+use babelea_minidora::stigmergy::{PersistentSwarmPod, StigmergicOutput};
 use babelea_minidora::swarm::{
     RlConsensusMixer, SwarmConfig, SwarmEngine, SwarmTopology, DEFAULT_TREE_FANOUT,
 };
@@ -54,9 +56,10 @@ fn print_usage() {
         "Usage:
   babelea-minidora ingest     --memory <repo_dir> (--code <src_dir> | --text <text> | --file <path> | --stdin) [--today YYYY-MM-DD] [--subject auto|self|counterpart|world] [--core] [--pin]
   babelea-minidora vocab-init --weights <model.safetensors> --out <vocab.bvocab> [--memory <repo_dir>] [--vocab-add <TERM=CTX|HINT>] [--ridge-lambda 0.05]
-  babelea-minidora vocab-ask  --vocab <vocab.bvocab> --memory <repo_dir> --weights <model.safetensors> --query <text> [--decoder hybrid|engram]
+  babelea-minidora vocab-ask  --vocab <vocab.bvocab> --weights <model.safetensors> --query <text> [--memory <repo_dir>] [--decoder hybrid|engram] [--remote <addr>] [--domains 1,2] [--auth-token <TOKEN>]
   babelea-minidora swarm-init --memory <repo_dir> --weights <model.safetensors> --out <pod.bswarm> [--agents N]
-  babelea-minidora swarm-ask  --swarm <pod.bswarm> --weights <model.safetensors> --query <text> [--waves 5] [--vocab <vocab.bvocab>] [--memory <repo_dir> --remember <text>]
+  babelea-minidora swarm-ask  --swarm <pod.bswarm> --weights <model.safetensors> --query <text> [--waves 5] [--vocab <vocab.bvocab>] [--memory <repo_dir> --remember <text>] [--remote <addr>] [--domains 1,2] [--auth-token <TOKEN>]
+  babelea-minidora repl       --weights <model.safetensors> [--remote <addr>] [--domains 1] [--memory <repo_dir>] [--vocab <pod.bvocab>] [--swarm <pod.bswarm>] [--auth-token <TOKEN>] [--agents 17] [--budget 100] [--decoder hybrid|exoskeleton|engram|raw] [--dummy-weights]
   babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder hybrid|exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>] [--today YYYY-MM-DD] [--show-injected] [--remote <addr>] [--domains 1,2] [--l1-cache-mb 8] [--max-classification 1] [--no-compress] [--external-error <text>] [--dummy-weights]
   babelea-minidora inject   --memory <repo_dir> --query <text> [--budget 100] [--today YYYY-MM-DD]
   babelea-minidora index    --memory <repo_dir>
@@ -68,7 +71,8 @@ fn print_usage() {
   babelea-minidora generate --weights <model.safetensors> --prompt <text> [--agents N] [--fanout F] [--mode SPEC] [--max-pixels N] [--temp F] [--top-p F] [--rep-penalty F] [--noise F] [--mixer <rl.safetensors>] [--dummy-weights]
   babelea-minidora inspect  --weights <model.safetensors>
   babelea-minidora build-shard --corpus <path> --out <shard.bin> [--domain-id 1] [--epoch 1]
-  babelea-minidora serve    (--manifest <manifest.json> | --shard <shard.bin> ...) [--bind 127.0.0.1:9470] [--workers 4] [--reload-poll-ms 1000] [--no-compress]
+  babelea-minidora serve    (--manifest <manifest.json> | --shard <shard.bin> ...) [--bind 127.0.0.1:9470] [--workers 4] [--reload-poll-ms 1000] [--no-compress] [--writable] [--live-dir <DIR>] [--auth-token <TOKEN>]
+  babelea-minidora remote-ingest --remote <addr> [--domain-id 1] (--text <text> | --file <path> | --stdin) [--classification 0] [--auth-token <TOKEN>] [--no-compress]
   babelea-minidora speak    --weights <Minidora-Audio/model.safetensors> --text <kana_text> --out <out.wav> [--audio-config <config.json>] [--speed 1.0] [--pitch 0.0] [--seed 0]
 
 Decoder & Swarm Options:
@@ -92,8 +96,12 @@ L2 Knowledge Server / L1 Representative Receiver Options:
   --shard <PATH>            Direct shard file for `serve` (repeatable, no manifest needed)
   --workers <N>             `serve` worker threads (default 4)
   --reload-poll-ms <MS>     `serve` manifest reload poll interval (default 1000)
-  --no-compress             Disable LZSS response compression (`serve` and `--remote`)
-  --remote <ADDR>           Enable the L1 RepresentativeReceiver on `ask` / `answer` / `pipe`
+  --no-compress             Disable LZSS response compression (`serve`, `remote-ingest`, and `--remote`)
+  --writable                Enable live ingest writes on `serve`
+  --live-dir <DIR>          Persist live ingested chunks under DIR on `serve`
+  --auth-token <TOKEN>      Shared auth token for L2 (`serve`/clients); falls back to BABELEA_AUTH_TOKEN
+  --classification <u8>     Classification for `remote-ingest` live facts (default 0)
+  --remote <ADDR>           Enable the L1 RepresentativeReceiver on `ask` / `answer` / `pipe` / `vocab-ask` / `swarm-ask` / `repl`
   --domains <ID,ID,...>     Comma-separated domain ids for `--remote` (default 1)
   --l1-cache-mb <N>         L1 hot cache arena limit in MiB for `--remote` (default 8)
   --max-classification <u8> Highest classification served to `--remote` (default 1)
@@ -107,8 +115,11 @@ Japanese Speech (Minidora-Audio) Options:
 
 Remote notes:
   --memory is optional once --remote is given (no local repo means an empty local layer).
+  --auth-token / BABELEA_AUTH_TOKEN is never printed; banners only show auth=enabled|none.
   --decoder engram uses on-the-fly L1 recall through generate_grounded_with_l1; every other
-  decoder routes through the exoskeleton grounded receiver path."
+  decoder routes through the exoskeleton grounded receiver path.
+  `repl` keeps one model, one local memory snapshot, and one warm RepresentativeReceiver
+  alive; commands: /stats, /domains <ids>, /teach <text>, /speak <out.wav> <kana>, /quit."
     );
 }
 
@@ -174,6 +185,10 @@ fn main() {
     let mut audio_config_path: Option<PathBuf> = None;
     let mut speak_speed: f32 = 1.0;
     let mut speak_pitch: f32 = 0.0;
+    let mut explicit_auth_token: Option<String> = None;
+    let mut server_writable = false;
+    let mut server_live_dir: Option<PathBuf> = None;
+    let mut remote_classification: u8 = 0;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -452,6 +467,25 @@ fn main() {
                 });
                 i += 2;
             }
+            "--writable" => {
+                server_writable = true;
+                i += 1;
+            }
+            "--live-dir" if i + 1 < args.len() => {
+                server_live_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--auth-token" if i + 1 < args.len() => {
+                explicit_auth_token = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--classification" if i + 1 < args.len() => {
+                remote_classification = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --classification expects a u8 in 0..=255");
+                    std::process::exit(1);
+                });
+                i += 2;
+            }
             "--no-compress" => {
                 no_compress = true;
                 i += 1;
@@ -523,6 +557,11 @@ fn main() {
             }
         }
     }
+
+    let auth_token = resolve_auth_token(
+        explicit_auth_token,
+        env::var("BABELEA_AUTH_TOKEN").ok(),
+    );
 
     let decoder = explicit_decoder.unwrap_or(if explicit_copy_boost {
         DecoderBackend::Engram
@@ -792,6 +831,9 @@ fn main() {
                 bind_addr: bind_addr.clone(),
                 worker_threads: server_workers.max(1),
                 compress_responses: !no_compress,
+                auth_token: auth_token.clone(),
+                writable: server_writable,
+                live_dir: server_live_dir.clone(),
                 ..ServerConfig::default()
             };
             if manifest_path.is_some() {
@@ -804,16 +846,83 @@ fn main() {
             });
             let live = handle.registry();
             eprintln!(
-                "[babelea-server listening={} epoch={} shards={} workers={}]",
+                "[babelea-server listening={} epoch={} shards={} workers={} writable={} auth={}]",
                 handle.local_addr(),
                 live.current_epoch(),
                 live.current().shards().len(),
-                server_workers.max(1)
+                server_workers.max(1),
+                server_writable,
+                auth_status_label(auth_token.as_deref())
             );
             let _ = io::stderr().flush();
             loop {
                 std::thread::sleep(Duration::from_secs(60));
             }
+        }
+        "remote-ingest" => {
+            let Some(ref addr) = remote else {
+                eprintln!("error: --remote <addr> is required for remote-ingest");
+                std::process::exit(1);
+            };
+            let mut content = ingest_text;
+            if let Some(ref fpath) = input_file {
+                let fc = fs::read_to_string(fpath).unwrap_or_else(|e| {
+                    eprintln!("failed to read {}: {e}", fpath.display());
+                    std::process::exit(1);
+                });
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str(&fc);
+            }
+            if ingest_stdin {
+                let mut buf = String::new();
+                io::stdin().read_to_string(&mut buf).unwrap_or_else(|e| {
+                    eprintln!("failed to read stdin: {e}");
+                    std::process::exit(1);
+                });
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str(&buf);
+            }
+            if content.trim().is_empty() {
+                eprintln!(
+                    "error: provide --text <text>, --file <path>, or --stdin for remote-ingest"
+                );
+                std::process::exit(1);
+            }
+            let receiver = connect_receiver(
+                addr,
+                l1_cache_mb,
+                max_classification,
+                !no_compress,
+                auth_token.as_deref(),
+            );
+            let result = receiver.ingest_remote(
+                domain_id,
+                SlotRole::CurrentFact,
+                remote_classification,
+                &content,
+                &[],
+            );
+            receiver.shutdown();
+            match result {
+                Ok(resp) => {
+                    println!(
+                        "ingested remote domain={} epoch={} chunk_id={} added_chunks={}",
+                        domain_id, resp.shard_epoch, resp.chunk_id, resp.added_chunks
+                    );
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "error: remote-ingest failed: {} (reason={reason:?})",
+                        remote_ingest_error_hint(reason)
+                    );
+                    std::process::exit(1);
+                }
+            }
+            return;
         }
         "speak" => {
             let weights = weights_path.as_deref().unwrap_or_else(|| {
@@ -881,10 +990,12 @@ fn main() {
         _ => {}
     }
 
-    let use_dummy_weights = dummy_weights && matches!(sub, "ask" | "answer" | "pipe" | "generate");
+    let use_dummy_weights =
+        dummy_weights && matches!(sub, "ask" | "answer" | "pipe" | "generate" | "repl");
 
     let t_load = Instant::now();
     let mut tts_report: Option<(usize, usize, usize, usize)> = None;
+    let mut loaded_st: Option<SafeTensors> = None;
     let (w_path, tensor_count, total_params, dtype_summary, disk_mib, model) = if use_dummy_weights {
         (
             PathBuf::from("<in-memory-dummy>"),
@@ -914,6 +1025,9 @@ fn main() {
             eprintln!("invalid PNRLM4 weights: {e}");
             std::process::exit(1);
         });
+        if sub == "repl" {
+            loaded_st = Some(st);
+        }
         (
             w_path,
             tensor_count,
@@ -1023,8 +1137,13 @@ fn main() {
             };
 
             if let Some(ref addr) = remote {
-                let receiver =
-                    connect_receiver(addr, l1_cache_mb, max_classification, !no_compress);
+                let receiver = connect_receiver(
+                    addr,
+                    l1_cache_mb,
+                    max_classification,
+                    !no_compress,
+                    auth_token.as_deref(),
+                );
                 let active_domain = *domains.first().unwrap_or(&1u16);
                 match decoder {
                     DecoderBackend::Engram => {
@@ -1273,8 +1392,13 @@ fn main() {
                     }),
                     None => Vec::new(),
                 };
-                let receiver =
-                    connect_receiver(addr, l1_cache_mb, max_classification, !no_compress);
+                let receiver = connect_receiver(
+                    addr,
+                    l1_cache_mb,
+                    max_classification,
+                    !no_compress,
+                    auth_token.as_deref(),
+                );
                 match decoder {
                     DecoderBackend::Engram | DecoderBackend::Raw => {
                         let slots = match receiver.prefetch(&query, &domains, budget_u16(budget)) {
@@ -1395,9 +1519,15 @@ fn main() {
             let stdin = io::stdin();
             let stdout = io::stdout();
             let mut out = io::BufWriter::new(stdout.lock());
-            let remote_receiver = remote
-                .as_deref()
-                .map(|addr| connect_receiver(addr, l1_cache_mb, max_classification, !no_compress));
+            let remote_receiver = remote.as_deref().map(|addr| {
+                connect_receiver(
+                    addr,
+                    l1_cache_mb,
+                    max_classification,
+                    !no_compress,
+                    auth_token.as_deref(),
+                )
+            });
             let local_entries: Vec<MemoryEntry> = match memory_dir.as_deref() {
                 Some(dir) => load_memory_repo(dir).unwrap_or_else(|e| {
                     eprintln!("load error: {e}");
@@ -1628,13 +1758,13 @@ fn main() {
             let pod_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             if let Some(ref rem_txt) = remember_text {
-                let dir = memory_dir.unwrap_or_else(|| {
+                let dir = memory_dir.as_deref().unwrap_or_else(|| {
                     eprintln!("error: --memory <repo_dir> is required with --remember");
                     std::process::exit(1);
                 });
                 let td = today.as_deref().unwrap_or("2026-12-15");
                 let updated = pod
-                    .absorb_incremental_text(&model, &dir, rem_txt, td)
+                    .absorb_incremental_text(&model, dir, rem_txt, td)
                     .unwrap_or_else(|e| {
                         eprintln!("incremental remember error: {e}");
                         std::process::exit(1);
@@ -1652,16 +1782,80 @@ fn main() {
                 .iter()
                 .map(|a| format!("w{}:#{}({},e={:.3})", a.wave, a.agent_id, a.domain, a.gla_energy))
                 .collect();
+            if remote.is_none() {
+                eprintln!(
+                    "[stigmergy specialists={} waves_fired={}/{} active={:?} blackboard={:?} pod_load={pod_load_ms:.1}ms exec={q_ms:.1}ms gated={}]",
+                    pod.specialists.len(),
+                    res.waves_fired,
+                    max_waves,
+                    wave_summary,
+                    res.blackboard_symbols,
+                    res.gated
+                );
+                println!("{}", res.answer);
+                return;
+            }
+            let addr = remote.as_deref().unwrap_or("127.0.0.1:9470");
+            let entries: Vec<MemoryEntry> = match memory_dir.as_deref() {
+                Some(dir) => load_memory_repo(dir).unwrap_or_else(|e| {
+                    eprintln!("load error: {e}");
+                    std::process::exit(1);
+                }),
+                None => Vec::new(),
+            };
+            let receiver = connect_receiver(
+                addr,
+                l1_cache_mb,
+                max_classification,
+                !no_compress,
+                auth_token.as_deref(),
+            );
+            let mut remote_query = query.clone();
+            for sym in res.blackboard_symbols.iter().take(4) {
+                if !remote_query.contains(sym.as_str()) {
+                    remote_query.push(' ');
+                    remote_query.push_str(sym);
+                }
+            }
+            let exo = if matches!(decoder, DecoderBackend::Exoskeleton) {
+                MinidoraExoskeleton::new(&engine, profile.clone())
+            } else {
+                MinidoraExoskeleton::new_hybrid(&engine, profile.clone())
+            };
+            let mut repack_ctrl = RepackController::new(RepackConfig::default());
+            let rem_out = exo.answer_with_receiver(
+                &remote_query,
+                &entries,
+                &receiver,
+                &domains,
+                budget,
+                max_classification,
+                today.as_deref(),
+                audience.as_deref(),
+                external_error.as_deref(),
+                Some(&mut repack_ctrl),
+                &cfg,
+            );
+            let (answer, gated, source) = select_swarm_remote_answer(&res, &rem_out);
+            let remote_epoch = receiver.last_shard_epoch();
+            receiver.shutdown();
+            let total_ms = t_q.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[stigmergy specialists={} waves_fired={}/{} active={:?} blackboard={:?} pod_load={pod_load_ms:.1}ms exec={q_ms:.1}ms gated={}]",
+                "[stigmergy+remote specialists={} waves_fired={}/{} active={:?} blackboard={:?} remote_query={:?} local_gated={} remote_gated={} remote_res={:.3} remote_slots={} source={} gated={} pod_load={pod_load_ms:.1}ms local_exec={q_ms:.1}ms exec={total_ms:.1}ms addr={addr} epoch={remote_epoch} domains={domains:?}]",
                 pod.specialists.len(),
                 res.waves_fired,
                 max_waves,
                 wave_summary,
                 res.blackboard_symbols,
-                res.gated
+                remote_query,
+                res.gated,
+                rem_out.gated,
+                rem_out.top_resonance,
+                rem_out.active_slots,
+                source,
+                gated
             );
-            println!("{}", res.answer);
+            println!("{answer}");
         }
         "vocab-init" => {
             let dest = out_path.or(vocab_pod_path).unwrap_or_else(|| {
@@ -1702,19 +1896,110 @@ fn main() {
                 eprintln!("error: --vocab <vocab.bvocab> is required for vocab-ask");
                 std::process::exit(1);
             };
-            let dir = memory_dir.unwrap_or_else(|| {
-                eprintln!("error: --memory <repo_dir> is required for vocab-ask");
-                std::process::exit(1);
-            });
             if query.is_empty() {
                 eprintln!("error: --query <text> is required for vocab-ask");
                 std::process::exit(1);
             }
-            let t0 = Instant::now();
-            let entries = load_memory_repo(&dir).unwrap_or_else(|e| {
-                eprintln!("load error: {e}");
+            if remote.is_none() && memory_dir.is_none() {
+                eprintln!("error: --memory <repo_dir> is required for vocab-ask without --remote");
                 std::process::exit(1);
-            });
+            }
+            let t0 = Instant::now();
+            let entries: Vec<MemoryEntry> = match memory_dir.as_deref() {
+                Some(dir) => load_memory_repo(dir).unwrap_or_else(|e| {
+                    eprintln!("load error: {e}");
+                    std::process::exit(1);
+                }),
+                None => Vec::new(),
+            };
+            if let Some(ref addr) = remote {
+                let receiver = connect_receiver(
+                    addr,
+                    l1_cache_mb,
+                    max_classification,
+                    !no_compress,
+                    auth_token.as_deref(),
+                );
+                match decoder {
+                    DecoderBackend::Engram => {
+                        let (core_premise, evidence_slots) =
+                            match receiver.prefetch(&query, &domains, budget_u16(budget)) {
+                                Ok(snap) => remote_grounded_slots(
+                                    &snap,
+                                    &entries,
+                                    &query,
+                                    &domains,
+                                    budget,
+                                    max_classification,
+                                    today.as_deref(),
+                                    audience.as_deref(),
+                                    cfg.topology.max_non_shared_slots(),
+                                ),
+                                Err(_) => {
+                                    let inj = inject_within_budget(
+                                        &entries,
+                                        &query,
+                                        budget,
+                                        today.as_deref(),
+                                        audience.as_deref(),
+                                    );
+                                    inj.to_grounded_evidence_slots(
+                                        cfg.topology.max_non_shared_slots(),
+                                    )
+                                }
+                            };
+                        let (ans, jumps) = vl.generate_grounded_vocab_jump(
+                            &engine,
+                            &core_premise,
+                            &evidence_slots,
+                            &query,
+                            &cfg,
+                            copy_boost,
+                        );
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "[vocab-remote+engram entries={} copy_jumps={jumps} f16_ridge={} agents={n_agents} addr={addr} epoch={} domains={domains:?} slots={} exec={elapsed_ms:.1}ms]",
+                            vl.entries.len(),
+                            vl.ridge.is_f16(),
+                            receiver.last_shard_epoch(),
+                            evidence_slots.len()
+                        );
+                        println!("{ans}");
+                    }
+                    _ => {
+                        let exo = MinidoraExoskeleton::new_hybrid(&engine, profile.clone());
+                        let mut repack_ctrl = RepackController::new(RepackConfig::default());
+                        let out = exo.answer_with_receiver(
+                            &query,
+                            &entries,
+                            &receiver,
+                            &domains,
+                            budget,
+                            max_classification,
+                            today.as_deref(),
+                            audience.as_deref(),
+                            external_error.as_deref(),
+                            Some(&mut repack_ctrl),
+                            &cfg,
+                        );
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "[vocab-remote+hybrid entries={} f16_ridge={} addr={addr} epoch={} domains={domains:?} slots={} res={:.3} gated={} mem_tok={}/{} exec={elapsed_ms:.1}ms]",
+                            vl.entries.len(),
+                            vl.ridge.is_f16(),
+                            receiver.last_shard_epoch(),
+                            out.active_slots,
+                            out.top_resonance,
+                            out.gated,
+                            out.used_tokens,
+                            budget
+                        );
+                        println!("{}", out.answer);
+                    }
+                }
+                receiver.shutdown();
+                return;
+            }
             let inj = inject_within_budget(
                 &entries,
                 &query,
@@ -1757,6 +2042,390 @@ fn main() {
                     );
                     println!("{}", out.answer);
                 }
+            }
+        }
+        "repl" => {
+            let mut local_entries: Vec<MemoryEntry> = match memory_dir.as_deref() {
+                Some(dir) => load_memory_repo(dir).unwrap_or_else(|e| {
+                    eprintln!("load error: {e}");
+                    std::process::exit(1);
+                }),
+                None => Vec::new(),
+            };
+            let _pod: Option<PersistentSwarmPod> = swarm_pod_path.as_deref().map(|pod_file| {
+                PersistentSwarmPod::load_bswarm(pod_file).unwrap_or_else(|e| {
+                    eprintln!("failed to load {}: {e}", pod_file.display());
+                    std::process::exit(1);
+                })
+            });
+            let mut speech_engine: Option<MinidoraSpeechEngine> = None;
+            let mut speech_init_error: Option<String> = None;
+            if !use_dummy_weights {
+                if let Some(st) = loaded_st.as_ref().filter(|s| s.has_prefix("tts.")) {
+                    let built =
+                        WspJaConfig::resolve_config_path(&w_path, audio_config_path.as_deref())
+                            .and_then(|cp| WspJaConfig::load_from_json(&cp))
+                            .and_then(|acfg| {
+                                MinidoraSpeechEngine::from_safetensors(&model, st, acfg)
+                            });
+                    match built {
+                        Ok(speech) => speech_engine = Some(speech),
+                        Err(e) => speech_init_error = Some(e),
+                    }
+                }
+            }
+            let receiver: Option<RepresentativeReceiver> = remote.as_deref().map(|addr| {
+                connect_receiver(
+                    addr,
+                    l1_cache_mb,
+                    max_classification,
+                    !no_compress,
+                    auth_token.as_deref(),
+                )
+            });
+            let remote_label = remote.as_deref().unwrap_or("none");
+            eprintln!(
+                "[repl model={} remote={} domains={domains:?} auth={} ready]",
+                w_path.display(),
+                remote_label,
+                auth_status_label(auth_token.as_deref())
+            );
+            let _ = io::stderr().flush();
+            let exo = if matches!(decoder, DecoderBackend::Hybrid) {
+                MinidoraExoskeleton::new_hybrid(&engine, profile.clone())
+            } else {
+                MinidoraExoskeleton::new(&engine, profile.clone())
+            };
+            let mut repack_ctrl = RepackController::new(RepackConfig::default());
+            let mut turns: usize = 0;
+            let stdin = io::stdin();
+            for line_res in stdin.lock().lines() {
+                let Ok(line) = line_res else { break };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed == "/quit" || trimmed == "/exit" {
+                    break;
+                }
+                if trimmed == "/stats" {
+                    let (epoch, l1_chunks, l1_bytes, connected) = match receiver.as_ref() {
+                        Some(r) => {
+                            let s = r.stats();
+                            (s.shard_epoch, s.l1_chunks, s.l1_arena_bytes, s.connected)
+                        }
+                        None => (0u32, 0usize, 0usize, false),
+                    };
+                    println!(
+                        "[repl turns={turns} remote={remote_label} domains={domains:?} epoch={epoch} l1_chunks={l1_chunks} l1_bytes={l1_bytes} connected={connected}]"
+                    );
+                    let _ = io::stdout().flush();
+                    continue;
+                }
+                if trimmed == "/domains" || trimmed.starts_with("/domains ") {
+                    let arg = trimmed["/domains".len()..].trim();
+                    if arg.is_empty() {
+                        eprintln!("error: /domains requires <id,id,...>");
+                    } else {
+                        match parse_domain_list(arg) {
+                            Ok(parsed) => {
+                                domains = parsed;
+                                println!("[repl domains={domains:?}]");
+                            }
+                            Err(e) => eprintln!("error: {e}"),
+                        }
+                    }
+                    let _ = io::stdout().flush();
+                    continue;
+                }
+                if trimmed == "/teach" || trimmed.starts_with("/teach ") {
+                    let text = trimmed["/teach".len()..].trim();
+                    if text.is_empty() {
+                        eprintln!("error: /teach requires <text>");
+                        let _ = io::stdout().flush();
+                        continue;
+                    }
+                    if let Some(r) = receiver.as_ref() {
+                        let d = *domains.first().unwrap_or(&1u16);
+                        match r.ingest_remote(d, SlotRole::CurrentFact, 0, text, &[]) {
+                            Ok(resp) => println!(
+                                "[taught remote domain={} epoch={} added_chunks={}]",
+                                d, resp.shard_epoch, resp.added_chunks
+                            ),
+                            Err(reason) => eprintln!(
+                                "error: /teach remote ingest failed: {} (reason={reason:?})",
+                                remote_ingest_error_hint(reason)
+                            ),
+                        }
+                    } else if let Some(dir) = memory_dir.as_deref() {
+                        let opts = IngestOptions {
+                            today_iso: today
+                                .clone()
+                                .unwrap_or_else(|| "2026-12-14".to_string()),
+                            subject_override: None,
+                            salience_override: None,
+                            audience: audience.clone(),
+                            force_core: false,
+                            pin: false,
+                        };
+                        match ingest_raw_text_to_repo(dir, text, &opts) {
+                            Ok(_) => match load_memory_repo(dir) {
+                                Ok(entries) => {
+                                    local_entries = entries;
+                                    println!(
+                                        "[taught local entries={}]",
+                                        local_entries.len()
+                                    );
+                                }
+                                Err(e) => eprintln!(
+                                    "error: /teach local reload failed: {e}"
+                                ),
+                            },
+                            Err(e) => eprintln!("error: /teach local ingest failed: {e}"),
+                        }
+                    } else {
+                        eprintln!("error: /teach requires --remote <addr> or --memory <repo_dir>");
+                    }
+                    let _ = io::stdout().flush();
+                    continue;
+                }
+                if trimmed == "/speak" || trimmed.starts_with("/speak ") {
+                    let rest = trimmed["/speak".len()..].trim();
+                    let Some((out_wav, kana)) = parse_speak_command(rest) else {
+                        eprintln!("error: usage: /speak <out.wav> <kana_text>");
+                        let _ = io::stdout().flush();
+                        continue;
+                    };
+                    if let Some(ref speech) = speech_engine {
+                        match speech.speak_to_wav(
+                            &kana,
+                            &out_wav,
+                            speak_speed,
+                            speak_pitch,
+                            cfg.seed,
+                        ) {
+                            Ok((samples, sample_rate)) => {
+                                let duration_ms = if sample_rate == 0 {
+                                    0.0
+                                } else {
+                                    (samples as f64) * 1000.0 / (sample_rate as f64)
+                                };
+                                println!(
+                                    "[spoke {} samples={samples} ms={duration_ms:.1}]",
+                                    out_wav.display()
+                                );
+                            }
+                            Err(e) => eprintln!("error: /speak failed: {e}"),
+                        }
+                    } else if let Some(ref err) = speech_init_error {
+                        eprintln!("error: /speak unavailable: {err}");
+                    } else {
+                        eprintln!(
+                            "error: /speak requires Minidora-Audio weights with tts.* tensors"
+                        );
+                    }
+                    let _ = io::stdout().flush();
+                    continue;
+                }
+                if trimmed.starts_with('/') {
+                    eprintln!(
+                        "error: unknown repl command '{}'",
+                        trimmed.split_whitespace().next().unwrap_or(trimmed)
+                    );
+                    continue;
+                }
+                let t0 = Instant::now();
+                let (ans, gated, used_toks, res_score, slots, source): (
+                    String,
+                    bool,
+                    usize,
+                    f32,
+                    usize,
+                    &'static str,
+                ) = match decoder {
+                    DecoderBackend::Engram => {
+                        let (core_premise, evidence_slots) = match receiver.as_ref() {
+                            Some(r) => {
+                                match r.prefetch(trimmed, &domains, budget_u16(budget)) {
+                                    Ok(snap) => remote_grounded_slots(
+                                        &snap,
+                                        &local_entries,
+                                        trimmed,
+                                        &domains,
+                                        budget,
+                                        max_classification,
+                                        today.as_deref(),
+                                        audience.as_deref(),
+                                        cfg.topology.max_non_shared_slots(),
+                                    ),
+                                    Err(_) => {
+                                        let inj = inject_within_budget(
+                                            &local_entries,
+                                            trimmed,
+                                            budget,
+                                            today.as_deref(),
+                                            audience.as_deref(),
+                                        );
+                                        inj.to_grounded_evidence_slots(
+                                            cfg.topology.max_non_shared_slots(),
+                                        )
+                                    }
+                                }
+                            }
+                            None => {
+                                let inj = inject_within_budget(
+                                    &local_entries,
+                                    trimmed,
+                                    budget,
+                                    today.as_deref(),
+                                    audience.as_deref(),
+                                );
+                                inj.to_grounded_evidence_slots(
+                                    cfg.topology.max_non_shared_slots(),
+                                )
+                            }
+                        };
+                        let (text, _jumps) = match vocab_layer.as_ref() {
+                            Some(vl) => vl.generate_grounded_vocab_jump(
+                                &engine,
+                                &core_premise,
+                                &evidence_slots,
+                                trimmed,
+                                &cfg,
+                                copy_boost,
+                            ),
+                            None => (
+                                engine.generate_grounded(
+                                    &core_premise,
+                                    &evidence_slots,
+                                    trimmed,
+                                    &cfg,
+                                    copy_boost,
+                                ),
+                                0,
+                            ),
+                        };
+                        let used = estimate_o200k_tokens(&core_premise);
+                        let source = if receiver.is_some() {
+                            "remote+engram"
+                        } else {
+                            "engram"
+                        };
+                        (text, false, used, 0.0f32, evidence_slots.len(), source)
+                    }
+                    DecoderBackend::Raw => {
+                        let slot_texts: Vec<String> = match receiver.as_ref() {
+                            Some(r) => {
+                                match r.prefetch(trimmed, &domains, budget_u16(budget)) {
+                                    Ok(snap) => remote_grounded_slots(
+                                        &snap,
+                                        &local_entries,
+                                        trimmed,
+                                        &domains,
+                                        budget,
+                                        max_classification,
+                                        today.as_deref(),
+                                        audience.as_deref(),
+                                        cfg.topology.max_non_shared_slots(),
+                                    )
+                                    .1
+                                    .into_iter()
+                                    .map(|(text, _)| text)
+                                    .collect(),
+                                    Err(_) => inject_within_budget(
+                                        &local_entries,
+                                        trimmed,
+                                        budget,
+                                        today.as_deref(),
+                                        audience.as_deref(),
+                                    )
+                                    .to_non_shared_swarm_slots(
+                                        cfg.topology.max_non_shared_slots(),
+                                    ),
+                                }
+                            }
+                            None => inject_within_budget(
+                                &local_entries,
+                                trimmed,
+                                budget,
+                                today.as_deref(),
+                                audience.as_deref(),
+                            )
+                            .to_non_shared_swarm_slots(cfg.topology.max_non_shared_slots()),
+                        };
+                        let aligned = build_aligned_assistant_prompt_for_model(&model, trimmed);
+                        let text =
+                            engine.generate_with_non_shared_contexts(&slot_texts, &aligned, &cfg);
+                        let used = estimate_o200k_tokens(&slot_texts.join("\n"));
+                        let slots = slot_texts.len();
+                        let source = if receiver.is_some() { "remote+raw" } else { "raw" };
+                        (text, false, used, 0.0f32, slots, source)
+                    }
+                    _ => {
+                        if let Some(r) = receiver.as_ref() {
+                            let out = exo.answer_with_receiver(
+                                trimmed,
+                                &local_entries,
+                                r,
+                                &domains,
+                                budget,
+                                max_classification,
+                                today.as_deref(),
+                                audience.as_deref(),
+                                external_error.as_deref(),
+                                Some(&mut repack_ctrl),
+                                &cfg,
+                            );
+                            let source = if matches!(decoder, DecoderBackend::Hybrid) {
+                                "remote+hybrid"
+                            } else {
+                                "remote+exoskeleton"
+                            };
+                            (
+                                out.answer,
+                                out.gated,
+                                out.used_tokens,
+                                out.top_resonance,
+                                out.active_slots,
+                                source,
+                            )
+                        } else {
+                            let inj = inject_within_budget(
+                                &local_entries,
+                                trimmed,
+                                budget,
+                                today.as_deref(),
+                                audience.as_deref(),
+                            );
+                            let out = exo.answer_injection(trimmed, &inj, &cfg);
+                            let source = if matches!(decoder, DecoderBackend::Hybrid) {
+                                "local+hybrid"
+                            } else {
+                                "local+exoskeleton"
+                            };
+                            (
+                                out.answer,
+                                out.gated,
+                                out.used_tokens,
+                                out.top_resonance,
+                                out.active_slots,
+                                source,
+                            )
+                        }
+                    }
+                };
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                turns += 1;
+                let epoch = receiver.as_ref().map(|r| r.last_shard_epoch()).unwrap_or(0);
+                eprintln!(
+                    "[repl+{source} turn={turns} model={} addr={remote_label} epoch={epoch} domains={domains:?} agents={n_agents} slots={slots} mem_tok={used_toks}/{budget} res={res_score:.3} gated={gated} exec={elapsed_ms:.1}ms]",
+                    w_path.display()
+                );
+                println!("{ans}");
+                let _ = io::stdout().flush();
+            }
+            if let Some(r) = receiver.as_ref() {
+                r.shutdown();
             }
         }
         other => {
@@ -1810,23 +2479,105 @@ fn budget_u16(budget: usize) -> u16 {
     budget.clamp(1, u16::MAX as usize) as u16
 }
 
+fn resolve_auth_token(explicit: Option<String>, env_value: Option<String>) -> Option<String> {
+    match explicit {
+        Some(token) if !token.is_empty() => Some(token),
+        Some(_) => None,
+        None => env_value.filter(|token| !token.is_empty()),
+    }
+}
+
+fn auth_status_label(token: Option<&str>) -> &'static str {
+    if token.is_some() {
+        "enabled"
+    } else {
+        "none"
+    }
+}
+
+fn remote_ingest_error_hint(reason: RemoteFallbackReason) -> &'static str {
+    match reason {
+        RemoteFallbackReason::IoDisconnected => {
+            "remote server unreachable or authentication failed"
+        }
+        RemoteFallbackReason::ProtocolError => {
+            "server rejected the write (read-only, unauthorized, or invalid request)"
+        }
+        RemoteFallbackReason::Timeout => "remote server timed out",
+        RemoteFallbackReason::CircuitOpen => {
+            "receiver circuit breaker is open after repeated failures"
+        }
+        RemoteFallbackReason::ChecksumMismatch => "response checksum mismatch",
+        RemoteFallbackReason::InsufficientEvidence | RemoteFallbackReason::ZeroHits => {
+            "remote server returned no usable response"
+        }
+    }
+}
+
+fn parse_speak_command(rest: &str) -> Option<(PathBuf, String)> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_at = trimmed
+        .char_indices()
+        .find(|(_, c)| c.is_whitespace())
+        .map(|(i, _)| i)?;
+    let out = trimmed[..split_at].trim();
+    let kana = trimmed[split_at..].trim();
+    if out.is_empty() || kana.is_empty() {
+        return None;
+    }
+    Some((PathBuf::from(out), kana.to_string()))
+}
+
+fn select_swarm_remote_answer(
+    local: &StigmergicOutput,
+    remote: &ExoskeletonOutput,
+) -> (String, bool, &'static str) {
+    if local.gated && !remote.gated {
+        return (remote.answer.clone(), false, "remote");
+    }
+    if !local.gated && remote.gated {
+        return (local.answer.clone(), false, "local");
+    }
+    if local.gated {
+        return (local.answer.clone(), true, "local");
+    }
+    let local_trim = local.answer.trim();
+    let remote_trim = remote.answer.trim();
+    if local_trim.is_empty() && !remote_trim.is_empty() {
+        return (remote.answer.clone(), false, "remote");
+    }
+    if !remote_trim.is_empty() && remote_trim != local_trim {
+        let supplemented = format!("{}\n{}", local.answer.trim_end(), remote_trim);
+        return (supplemented, false, "local+remote");
+    }
+    (local.answer.clone(), false, "local")
+}
+
 fn connect_receiver(
     addr: &str,
     l1_cache_mb: usize,
     max_classification: u8,
     compress: bool,
+    auth_token: Option<&str>,
 ) -> RepresentativeReceiver {
     let rcfg = ReceiverConfig {
         addr: addr.to_string(),
         max_cache_bytes: l1_cache_mb.saturating_mul(1024 * 1024).max(64 * 1024),
         max_classification,
         compress,
+        auth_token: auth_token.map(str::to_owned),
         ..ReceiverConfig::default()
     };
     let receiver = RepresentativeReceiver::start(rcfg);
-    // The TCP connect manager runs off-thread; give it a moment so the first
-    // `prefetch` does not race an unestablished connection.
-    std::thread::sleep(Duration::from_millis(30));
+    // The TCP connect manager runs off-thread; wait briefly so the first
+    // request does not race an unestablished connection or auth handshake.
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while !receiver.stats().connected && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     receiver
 }
 
@@ -1955,5 +2706,83 @@ mod tests {
         };
         let out = engine.generate_with_non_shared_contexts(&[], "bench", &cfg);
         assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn test_resolve_auth_token_prefers_explicit_then_env() {
+        assert_eq!(
+            resolve_auth_token(Some("cli".to_string()), Some("env".to_string())),
+            Some("cli".to_string())
+        );
+        assert_eq!(
+            resolve_auth_token(None, Some("env".to_string())),
+            Some("env".to_string())
+        );
+        assert_eq!(resolve_auth_token(None, Some(String::new())), None);
+        assert_eq!(resolve_auth_token(Some(String::new()), Some("env".to_string())), None);
+        assert_eq!(resolve_auth_token(None, None), None);
+    }
+
+    #[test]
+    fn test_auth_status_label_never_exposes_token() {
+        assert_eq!(auth_status_label(Some("secret-token")), "enabled");
+        assert_eq!(auth_status_label(None), "none");
+        assert!(!auth_status_label(Some("secret-token")).contains("secret"));
+    }
+
+    #[test]
+    fn test_parse_speak_command() {
+        let (path, kana) = parse_speak_command("out.wav ドウゾ").unwrap();
+        assert_eq!(path, PathBuf::from("out.wav"));
+        assert_eq!(kana, "ドウゾ");
+        assert!(parse_speak_command("").is_none());
+        assert!(parse_speak_command("only.wav").is_none());
+        assert!(parse_speak_command("out.wav   ").is_none());
+    }
+
+    fn swarm_local(answer: &str, gated: bool) -> StigmergicOutput {
+        StigmergicOutput {
+            answer: answer.to_string(),
+            gated,
+            waves_fired: 1,
+            activated_agents: Vec::new(),
+            blackboard_symbols: Vec::new(),
+            used_tokens: 0,
+        }
+    }
+
+    fn swarm_remote(answer: &str, gated: bool, resonance: f32) -> ExoskeletonOutput {
+        ExoskeletonOutput {
+            answer: answer.to_string(),
+            gated,
+            used_tokens: 0,
+            active_slots: 1,
+            top_resonance: resonance,
+            winning_cohort: 0,
+            engram_selected: false,
+        }
+    }
+
+    #[test]
+    fn test_select_swarm_remote_answer() {
+        let (ans, gated, source) =
+            select_swarm_remote_answer(&swarm_local("x", true), &swarm_remote("r", false, 0.9));
+        assert_eq!((ans.as_str(), gated, source), ("r", false, "remote"));
+
+        let (ans, gated, source) =
+            select_swarm_remote_answer(&swarm_local("l", false), &swarm_remote("r", true, 0.1));
+        assert_eq!((ans.as_str(), gated, source), ("l", false, "local"));
+
+        let (ans, gated, source) =
+            select_swarm_remote_answer(&swarm_local("l", false), &swarm_remote("l", false, 0.2));
+        assert_eq!((ans.as_str(), gated, source), ("l", false, "local"));
+
+        let (ans, gated, source) =
+            select_swarm_remote_answer(&swarm_local("l", false), &swarm_remote("r", false, 0.2));
+        assert_eq!((ans.as_str(), gated, source), ("l\nr", false, "local+remote"));
+
+        let (ans, gated, source) =
+            select_swarm_remote_answer(&swarm_local("l", true), &swarm_remote("r", true, 0.2));
+        assert_eq!((ans.as_str(), gated, source), ("l", true, "local"));
     }
 }
