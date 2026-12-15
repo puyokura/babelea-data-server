@@ -1,60 +1,116 @@
-# Babelea-Minidora (`v0.8.0`)
+# babelea-data-server
 
-**Minidora-Dedicated Deterministic Exoskeleton, Native FP16 (`F16C + AVX2`) Dual-Architecture Engine, Zero-Gradient FP16 Babelea Vocabulary & Closed-Form Cholesky Ridge Layer (`.bvocab`), Codebase AST Call-Graph Distiller & Persistent Heterogeneous Specialist Swarm (`.bswarm` Stigmergy, `N = 1 .. ∞`)** in 100% pure Rust (`[dependencies]` completely empty), wrapping **100% frozen [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora)** across all upstream checkpoints automatically:
+Fork of [`Babelea/Babelea-Minidora`](https://github.com/Babelea/Babelea-Minidora) (`v0.8.0`, MIT, zero external crate dependencies) extended with a two-tier L2 Knowledge Server / L1 Representative Receiver (`BDAT` binary TCP protocol + `.bshard` static knowledge shards) and native pure-Rust support for updated [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora) (`b2ff79a`, 3.42M & 8.17M FP16/F32) and [`summerAIO/Minidora-Audio`](https://huggingface.co/summerAIO/Minidora-Audio) (`9b5b140`, 24 kHz Japanese TTS).
 
-- **`MiniDoraGLACommModel` FP16 (`8,172,068` params, `131` tensors: `127` `F16` + `4` `F32`, `15.61 MiB` on-disk / `16.67 MiB` runtime weights, latest HF `main` `53404e26`) & F32 (`31.19 MiB`, `1a04148c`)**: Frozen 4-layer `PNRLM4` encoder + 4-layer **Causal Depthwise `Conv1d(k=7)` + 8-Head Gated Linear Attention (`GLA`, $S_t^{(h)} = \alpha_t^{(h)} S_{t-1}^{(h)} + k_t^{(h)} \otimes v_t^{(h)} \in \mathbb{R}^{32 \times 32}$) + SwiGLU (`256 -> 1024 -> 256`)** + `CrossLayerCommRouter` (`router_weights = [0.6501, 0.0500, 0.0500, 0.2499]` on `53404e26`). Executed with native half-precision **`F16C + AVX2 + FMA` register-level `matvec_f16` (`-46.5%` weight RAM, `1.34x–1.42x` faster end-to-end QA)** and exact $O(1)$ incremental recurrence (`156 KiB` F32 / `78 KiB` `.bswarm` FP16 state per agent).
-- **`PNRLM4ForByteRGB` (`3,420,160` params, `48` tensors, `13.68 MB`, legacy HF `8dcf5efc`)**: 4-layer Byte-RGB nonlinear low-rank recurrent model (`4 KiB` F32 / `2 KiB` FP16 state per agent, `### ユーザー:` SFT).
+## Upstream Lineage
 
-## Key Capabilities (`v0.8.0`, Zero External Crates, Zero Model Training)
+- **Base Engine (`v0.8.0`, verbatim upstream core)**: [`Babelea/Babelea-Minidora`](https://github.com/Babelea/Babelea-Minidora) — Native FP16 (`F16C + AVX2 + FMA`) dual-architecture runtime (`PNRLM4ForByteRGB` 3.42M & `MiniDoraGLACommModel` 8.17M), `.bvocab` Cholesky Ridge vocabulary layer (`src/vocab_layer.rs`), codebase AST call-graph distiller (`src/code_ast.rs`), persistent `.bswarm` stigmergy (`src/stigmergy.rs`), and zero-training reasoning layer (`src/reasoning.rs`).
+- **Deterministic Repack & Neveremem Specs**: Aligned with [`Babelea/Babelea`](https://github.com/Babelea/Babelea) (`SPEC §8` closed-class identifier extraction in `src/repack.rs`) and [`deshihito/neveremem`](https://github.com/deshihito/neveremem) (100-token structural memory engine in `src/neveremem.rs`).
+- **Fork Extensions (Zero External Crates, Zero `unsafe`)**:
+  - **L2 Knowledge Server (`serve`, `build-shard`)**: Immutable `.bshard` shards (CRC32C header, FNV-1a64 BM25 + trigger index, RGB-3 arena), `BDAT` TCP framing with LZSS compression, and zero-downtime manifest hot-swap (`src/net_proto.rs`, `src/dataset_server.rs`).
+  - **L1 Representative Receiver (`--remote`)**: Single-TCP connection per process, wait-free `L1CacheSnapshot` (2048-bit Bloom + open-addressing triggers + CLOCK eviction), 4-layer 100-token merge, tiled `AGENT_TILE = 256` Swarm scaling (65,536+ agents), deterministic single-shot `REPACK` on `--external-error`, on-the-fly `engram` trigger injection, and fail-closed `U4` abstention (`src/l1_cache.rs`, `src/receiver.rs`, `src/repack.rs`).
+  - **Updated `minidora` & `Minidora-Audio` (`speak`, `inspect`, `--top-p`, `--rep-penalty`)**: Integer SafeTensors dtypes (`I8`/`I16`/`I32`/`I64`/`U8`..`U64`), Top-P + repetition penalty + `<|end|>` stop sampling, and full pure-Rust `MinidoraForJapaneseSpeech` offline 24 kHz Japanese TTS (`kana_labels` frontend, frozen PNRLM4 phone scoring + rank-53 `delta_b @ delta_a`, CSR sparse threshold gates, banded Cholesky MLPG, warped minimum-phase mel-cepstrum vocoder, 16-bit PCM WAV writer with CC BY 3.0 `LIST/INFO/ICMT` credit chunk in `src/audio.rs`).
 
-- **Native FP16 Babelea Dedicated Vocabulary & Closed-Form Cholesky Ridge Layer (`src/vocab_layer.rs`, `.bvocab`, `vocab-init`, `vocab-ask`, `--vocab`)**: Offloads open-class domain vocabulary, coined terms, and code identifiers onto Babelea without neural gradient descent:
-  - **RGB-3 Phase-Locked Known-Anchor State Replacement**: Maps arbitrary-length OOV spans (e.g. 7-byte `"AegisDB"` where `7 % 3 == 1`) onto 16 pure `0 mod 3` native Japanese/code syntactic anchors when stepping `AgentState` and `ByteEngramCursor`, eliminating both OOD hidden-state shock in `PNRLM4 + CausalConv1d(k=7)` and `mod 3` Byte-RGB phase drift on downstream Japanese particles/copulas (`"です。"`, `"を起動する。"`).
-  - **Zero-Mean Orthogonal Bilinear GLA Fast-Weight Binding**: Injects zero-mean unit-norm KV bindings $\beta \, k^{(h)}(w) \otimes v^{(h)}(s)$ orthogonal to `SiLU`'s positive-orthant anisotropy cone into `8x32x32` GLA fast weights, achieving `7.04x` target-vs-distractor bilinear readout isolation (`0.4946` vs. `0.0703` on live `8.17M` FP16) and 1-step multi-byte **Copy Jump** emission.
-  - **Backprop-Free Cholesky Ridge Projector in `WeightBuf::F16`**: Solves $(X^\top X + \lambda I) W = X^\top Y$ in `f64` Cholesky factorization in `~5.8 ms` on CPU, packs $W^\top$ into `128 KiB` IEEE-754 FP16 (`WeightBuf::F16`, executed via `F16C + AVX2 + FMA`), and serializes compact `.bvocab` FP16 pods with 64-bit FNV-1a checksums.
-- **Native `F16` / `BF16` / `F32` SafeTensors & `F16C + AVX2` Half-Bandwidth Execution (`src/safetensors.rs`, `src/pnrlm4.rs`)**: Hardware `_mm256_cvtph_ps` (`F16C`) decoding, round-to-nearest-even `f32_to_f16` serializer, and compact `WeightBuf::F16` on-the-fly SIMD matrix-vector kernels across `PNRLM4`, `GLA`, and `.bvocab` Ridge layers.
-- **Persistent Heterogeneous Specialist Swarm & Multi-Wave Stigmergic Relay (`src/stigmergy.rs`, `swarm-init`, `swarm-ask`)**: Partitions modules and memory domains across $N$ non-collapsed persistent specialist `AgentState`s serialized in FP16 `.bswarm` pods (`2.9 ms` disk load, `9.39x` cumulative GLA associative effective rank expansion from `5.80` to `54.46` vs. monolithic `N=1`), probes read-only GLA associative energy $\|q^\top S^{(a)}\|_2$ without heap-clone overhead, relays recalled callees/symbols across a Stigmergic Blackboard (`Wave 1 -> Wave 2 -> ...`) to wake dormant cross-file specialists, and supports $O(1)$ single-specialist multi-turn `--remember` updates (`9/10` untouched specialists remain bit-identical).
-- **Zero-Dependency Multi-Language Codebase Call-Graph Mode (`src/code_ast.rs`, `ingest --code <path>`)**: Extracts Rust (`.rs`), Python (`.py`), TypeScript/JS (`.ts/.tsx/.js`), and Go (`.go`) function/method/struct/enum signatures and priority-ranked directed `caller -> callee` edges into module-tagged Neveremem entries (`subject: code:<module>`).
-- **Zero-Training Reasoning Layer (`src/reasoning.rs`)**: Unsupervised All-but-the-Top (`k=2`) Whitened `SpanMaxSim`, zero-dictionary Katakana ↔ English Metaphone bridge, 2–3 hop directional entity chains, possessive/code-symbol `U4` abstention gates, and symbolic ISO date/math operators.
-
-## Measured Benchmarks (`model_8m_fp16.safetensors` `53404e26` & Legacy `3.42M` `8dcf5efc`)
-
-| Benchmark Suite | Cases | `3.42M` F32 | `8.17M` F32 | `8.17M` Native FP16 (`53404e26`, with & without `.bvocab`) |
-| :--- | :--- | :--- | :--- | :--- |
-| `examples/sample_qa_bench.jsonl` | 6 | **`6 / 6`** (`1.0000`) | **`6 / 6`** (`1.0000`) | **`6 / 6`** (`1.0000`, `-29.6%` time) |
-| `examples/hard_qa_bench.jsonl` (v1: 5 categories) | 40 | **`39 / 40`** (`0.9983`) | **`39 / 40`** (`0.9983`) | **`39 / 40`** (`0.9983`, `-25.5%` time) |
-| `examples/hard_qa_bench_v2.jsonl` (v2: `xscript`, `hop`, `calc`, `multi`) | 32 | **`32 / 32`** (`1.0000`) | **`32 / 32`** (`1.0000`) | **`32 / 32`** (`1.0000`, `-25.2%` time) |
-
-### Self-Codebase Call-Graph & Stigmergic Emergence Ablation (`examples/code_qa_bench.jsonl`, 16 Cases on `./src`)
-
-| Architecture Mode | Total Accuracy | Signatures (`4`) | Cross-File Callees (`4`) | Multi-Wave Chains (`4`) | Avg Latency |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| Flat `ask` (`150`-tok, no `.bswarm`) | `4 / 16` (`25.0%`) | `3 / 4` | `0 / 4` | `0 / 4` | `810.3 ms` |
-| 1-Wave Specialist Swarm (`--waves 1`) | `8 / 16` (`50.0%`) | `4 / 4` | `0 / 4` | `0 / 4` | `63.0 ms` |
-| **Multi-Wave Persistent Swarm (`--waves 7`)** | **`16 / 16` (`100.0%`)** | **`4 / 4`** | **`4 / 4`** | **`4 / 4`** (`U4` `4/4`) | **`63.4 ms`** |
+See [docs/SPEC.md](docs/SPEC.md) for the upstream mathematical specification.
 
 ## Quick Start
+
+### 1. Build and Test
 
 ```bash
 cargo test --release --all-targets
 cargo build --release
-
-# Download latest FP16 8.17M MiniDoraGLACommModel (15.61 MiB)
-curl -L -o model.safetensors https://huggingface.co/summerAIO/minidora/resolve/main/model.safetensors
-./target/release/babelea-minidora inspect --weights model.safetensors
-
-# Compile a zero-gradient FP16 Babelea vocabulary pod (.bvocab) and run Copy-Jump / Hybrid QA
-./target/release/babelea-minidora vocab-init --memory ./code_mem --weights model.safetensors \
-  --vocab-add "AegisDB=対象の|決済プライマリストレージ" --out ./domain.bvocab
-./target/release/babelea-minidora vocab-ask --vocab ./domain.bvocab --memory ./code_mem \
-  --weights model.safetensors --query "決済基盤のプライマリストレージは何ですか？"
-
-# Ingest a codebase, initialize a persistent 10-specialist FP16 .bswarm pod, and trace cross-file call paths
-./target/release/babelea-minidora ingest --memory ./code_mem --code ./src
-./target/release/babelea-minidora swarm-init --memory ./code_mem --weights model.safetensors --out ./code.bswarm --agents 10
-./target/release/babelea-minidora swarm-ask --swarm ./code.bswarm --weights model.safetensors \
-  --query '`PersistentSwarmPod::query_stigmergic` から `gla_head_step` までの呼び出し経路は？'
 ```
 
-## Specification & License
+### 2. Download Models (MIT / CC BY 3.0)
 
-See [`docs/SPEC.md`](docs/SPEC.md) for the mathematical specification. Licensed under [MIT](LICENSE).
+```bash
+mkdir -p model model/audio
+
+# Latest summerAIO/minidora (text backbone)
+curl -L -o model/model.safetensors \
+  https://huggingface.co/summerAIO/minidora/resolve/main/model.safetensors
+
+# Optional: summerAIO/Minidora-Audio (text + 24 kHz Japanese TTS)
+curl -L -o model/audio/model.safetensors \
+  https://huggingface.co/summerAIO/Minidora-Audio/resolve/main/model.safetensors
+curl -L -o model/audio/config.json \
+  https://huggingface.co/summerAIO/Minidora-Audio/resolve/main/config.json
+
+./target/release/babelea-minidora inspect --weights model/model.safetensors
+./target/release/babelea-minidora inspect --weights model/audio/model.safetensors
+```
+
+### 3. L2 Knowledge Server & L1 Receiver
+
+```bash
+./target/release/babelea-minidora build-shard \
+  --corpus examples/sample_qa_bench.jsonl --domain-id 1 --epoch 1 --out qa_v1.bshard
+
+cat > manifest.json << 'EOF'
+{"manifest_epoch":1,"shards":[{"domain_id":1,"name":"qa","file":"qa_v1.bshard","fnv1a64":""}]}
+EOF
+
+./target/release/babelea-minidora serve \
+  --bind 127.0.0.1:9470 --manifest manifest.json --reload-poll-ms 1000 --workers 4
+
+./target/release/babelea-minidora ask \
+  --weights model/model.safetensors --remote 127.0.0.1:9470 --domains 1 \
+  --memory examples/sample_memory --query "傘はどこにありますか？" --agents 17
+
+./target/release/babelea-minidora pipe \
+  --weights model/model.safetensors --remote 127.0.0.1:9470 --domains 1 \
+  --agents 17 < examples/sample_qa_bench.jsonl
+```
+
+### 4. Offline Japanese Speech Synthesis (`Minidora-Audio`)
+
+```bash
+./target/release/babelea-minidora speak \
+  --weights model/audio/model.safetensors \
+  --text "こんにちは、みにどらです。" \
+  --out minidora.wav --speed 1.0 --pitch 0.0
+```
+
+### 5. Upstream `v0.8.0` Vocabulary & Persistent Specialist Swarm
+
+```bash
+./target/release/babelea-minidora vocab-init --memory examples/sample_memory \
+  --weights model/model.safetensors --vocab-add "AegisDB=対象の|決済プライマリストレージ" --out domain.bvocab
+./target/release/babelea-minidora vocab-ask --vocab domain.bvocab \
+  --memory examples/sample_memory --weights model/model.safetensors --query "傘はどこにありますか？"
+
+./target/release/babelea-minidora ingest --memory code_mem --code src
+./target/release/babelea-minidora swarm-init --memory code_mem --weights model/model.safetensors --out code.bswarm --agents 10
+./target/release/babelea-minidora swarm-ask --swarm code.bswarm --weights model/model.safetensors --query "kana_labels" --waves 5
+```
+
+## CLI Subcommands
+
+| Subcommand | Role |
+| :--- | :--- |
+| `build-shard` / `serve` | Compile `.bshard` shards and run the L2 `BDAT` TCP server with hot-swap |
+| `ask` / `answer` / `pipe` | Grounded QA (`hybrid`, `exoskeleton`, `engram`, `raw`) over local memory and/or `--remote` L2 |
+| `speak` | Offline 24 kHz Japanese TTS WAV synthesis with `summerAIO/Minidora-Audio` |
+| `vocab-init` / `vocab-ask` | Zero-gradient FP16 `.bvocab` Cholesky Ridge vocabulary layer (`v0.8.0`) |
+| `ingest` / `swarm-init` / `swarm-ask` | Write-time memory/codebase AST ingest & persistent `.bswarm` stigmergy (`v0.8.0`) |
+| `inject` / `index` / `decay` | Manage local Neveremem 100-token structural memory repositories |
+| `tune` / `bench` / `generate` / `inspect` | Optimize tuning profiles, measure Swarm throughput, sample (`--top-p`, `--rep-penalty`), inspect weights |
+
+Pass `--dummy-weights` to `ask` / `answer` / `pipe` / `generate` for offline smoke checks without model files.
+
+## Measured Results (Windows 11, `--release`, Frozen Checkpoints)
+
+- **Tests**: `cargo test --release --all-targets` — 94 passed (92 lib + 2 main), 0 failed, 0 compiler warnings.
+- **Updated `summerAIO/minidora` (`b2ff79a`, 3.42M F32)**:
+  - `examples/sample_qa_bench.jsonl` (6 cases): F1 `1.0000`
+  - `examples/hard_qa_bench.jsonl` (40 cases): F1 `0.9983`
+  - `examples/hard_qa_bench_v2.jsonl` (32 cases): F1 `1.0000`
+  - L2 `serve` + `--external-error` deterministic `REPACK` recovery (`SQLSTATE 40001`): grounded answer in `218.5 ms`; manifest hot-swap `epoch 1 -> 2` in `170.8 ms`; `engram --max-pixels 24` zero replacement characters (`U+FFFD`).
+- **Updated `summerAIO/Minidora-Audio` (`9b5b140`, `MinidoraForJapaneseSpeech`)**:
+  - `inspect`: detected 62 tensors (`3,420,160` text + `237,058` speech, `F32`/`I8`/`I16`/`I32`, `24000 Hz`).
+  - `speak` (`"こんにちは、みにどらです。"`): synthesized `2.01 s` (`48,240` samples, 24 kHz 16-bit mono WAV, `peak=30146`, `rms=0.1713`, `LIST/INFO/ICMT` Mei CC BY 3.0 credit) in `82.4 ms`.
+
+## License
+
+MIT License — see [LICENSE](LICENSE). Forked from [`Babelea/Babelea-Minidora`](https://github.com/Babelea/Babelea-Minidora) (Copyright (c) 2026 deshihito). When synthesizing audio with [`summerAIO/Minidora-Audio`](https://huggingface.co/summerAIO/Minidora-Audio), preserve the embedded HTS Voice "Mei" (CC BY 3.0) attribution chunk written into output WAV files.

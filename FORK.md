@@ -1,0 +1,32 @@
+# Fork Notes
+
+- **Upstream Base**: [`Babelea/Babelea-Minidora`](https://github.com/Babelea/Babelea-Minidora) (`v0.8.0`, commit `f2a7651`, MIT License; see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+- **Upstream Remote**: `git remote add upstream https://github.com/Babelea/Babelea-Minidora.git`
+- **Related Upstream Specifications Followed**:
+  - [`Babelea/Babelea`](https://github.com/Babelea/Babelea) (`SPEC §8` closed-class deterministic `REPACK` identifier extraction in `src/repack.rs`).
+  - [`deshihito/neveremem`](https://github.com/deshihito/neveremem) (100-token structural memory engine in `src/neveremem.rs`).
+
+## Purpose of This Fork
+
+Extend frozen `Babelea-Minidora` with a zero-dependency two-tier knowledge serving architecture (L2 Knowledge Server + L1 Representative Receiver) and native pure-Rust support for updated `summerAIO/minidora` (`b2ff79a`) and `summerAIO/Minidora-Audio` (`9b5b140`, 24 kHz Japanese TTS) while preserving upstream core modules untouched wherever possible.
+
+## Upstream Verbatim Modules (Unmodified)
+
+- `Cargo.toml`, `docs/SPEC.md`
+- `src/reasoning.rs`, `src/code_ast.rs`, `src/stigmergy.rs`, `src/vocab_layer.rs`, `src/neveremem.rs`
+- `examples/hard_qa_bench.jsonl`, `examples/hard_qa_bench_v2.jsonl`, `examples/code_qa_bench.jsonl`, `examples/tuned_profile.json`
+
+## Fork Additions and Integration Hooks
+
+- **New Modules (Zero External Crates, Zero `unsafe`)**:
+  - `src/net_proto.rs`: `BDAT` binary TCP framing, CRC32C, FNV-1a64, RGB-3 LZSS codec, RPC messages.
+  - `src/dataset_server.rs`: Immutable `.bshard` compiler/loader, BM25 + vocabulary trigger search, multi-worker TCP server, zero-downtime manifest hot-swap.
+  - `src/l1_cache.rs`: Wait-free `L1CacheSnapshot`, 2048-bit Bloom filter + open-addressing trigger table, CLOCK eviction, 4-layer 100-token budget merge.
+  - `src/receiver.rs`: Single-TCP `RepresentativeReceiver`, circuit breaker, stale-epoch invalidation.
+  - `src/repack.rs`: Deterministic `OnError` / `StageBoundary` detector aligned with `Babelea/Babelea` `SPEC §8`.
+  - `src/audio.rs`: Pure-Rust `MinidoraForJapaneseSpeech` 24 kHz Japanese TTS (`kana_labels`, frozen PNRLM4 phone scoring + rank-53 update, CSR threshold gates, banded Cholesky MLPG, warped minimum-phase mel-cepstrum vocoder, 16-bit PCM WAV writer with CC BY 3.0 `LIST/INFO/ICMT` credit chunk).
+- **Minimal Integration Hooks in Upstream Files**:
+  - `src/safetensors.rs`: Integer dtype support (`I8`/`I16`/`I32`/`I64`/`U8`–`U64`) for `Minidora-Audio` speech buffers.
+  - `src/pnrlm4.rs`: Top-P, repetition penalty, and `<|end|>` stop-marker sampling (`summerAIO/minidora` `b2ff79a`).
+  - `src/engram.rs`, `src/swarm.rs`, `src/exoskeleton.rs`, `src/babelea.rs`: L1 receiver hooks, tiled `AGENT_TILE = 256` Swarm scaling, `--external-error` single-shot `REPACK` recovery, and UTF-8 cutoff safety.
+  - `src/lib.rs`, `src/main.rs`: Module exports, `build-shard` / `serve` / `speak` subcommands, `--remote` / `--top-p` / `--rep-penalty` flags, and integration tests.

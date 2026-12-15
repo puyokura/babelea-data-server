@@ -410,6 +410,300 @@ impl<'a> MinidoraExoskeleton<'a> {
         }
     }
 
+    /// Compiles a four-layer merged L1 pack into [`CompiledSlots`] without re-tokenising the
+    /// already-budgeted evidence: style is inferred once, `ordered_items` map straight to micro
+    /// slots, and every slice payload reuses its aligned RGB3 pixels (`len % 3 == 0`).
+    pub fn compile_from_l1_pack(
+        &self,
+        pack: &crate::l1_cache::L1MergedPack,
+        query: &str,
+    ) -> CompiledSlots {
+        let mut style = infer_query_style(query);
+
+        if !pack.core_fused.trim().is_empty() {
+            for sent in split_atomic_clauses(&pack.core_fused, self.profile.max_slot_pixels * 3) {
+                if is_pure_tone_directive(&sent)
+                    && (sent.contains("丁寧")
+                        || sent.contains("敬語")
+                        || sent.contains("です")
+                        || sent.contains("ます"))
+                {
+                    style = StyleRegister::PoliteJa;
+                }
+            }
+        }
+
+        let mut slots: Vec<MicroSlot> = Vec::with_capacity(pack.ordered_items.len());
+        for (text, role, _entry_type, pixels) in &pack.ordered_items {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let aligned_pixels = if pixels.is_empty() {
+                pack_aligned_rgb3(&format!("\n{trimmed}"))
+            } else {
+                pixels.clone()
+            };
+            slots.push(MicroSlot {
+                text: trimmed.to_string(),
+                role: *role,
+                aligned_pixels,
+                lexical_score: 0.0,
+                traj_cos: 0.0,
+                slow_cos: 0.0,
+                resonance: 0.0,
+                has_anchor_hit: false,
+            });
+        }
+
+        CompiledSlots {
+            slots,
+            style,
+            used_tokens: pack.used_tokens,
+        }
+    }
+
+    fn u4_abstention(query: &str, used_tokens: usize) -> ExoskeletonOutput {
+        ExoskeletonOutput {
+            answer: abstention_for_query(query).to_string(),
+            gated: true,
+            used_tokens,
+            active_slots: 0,
+            top_resonance: 0.0,
+            winning_cohort: 0,
+            engram_selected: false,
+        }
+    }
+
+    fn l1_anchor_coverage(&self, query: &str, texts: &[String]) -> f32 {
+        let q_units = extract_content_units(query);
+        if q_units.is_empty() {
+            // No measurable query units: treat a non-empty cache as fully covering, an empty one
+            // as uncovered, so a shared cache never triggers a pointless `REPACK`.
+            return if texts.is_empty() { 0.0 } else { 1.0 };
+        }
+        // Coverage is measured over the *current query's* content units, never over the whole
+        // shared L1 cache: earlier queries may have accumulated unrelated chunks there.
+        let covered = q_units
+            .iter()
+            .filter(|u| {
+                texts.iter().any(|t| {
+                    t.contains(u.as_str()) || t.to_ascii_lowercase().contains(u.as_str())
+                })
+            })
+            .count();
+        covered as f32 / q_units.len() as f32
+    }
+
+    const REPACK_COVERAGE_FLOOR: f32 = 0.34;
+
+    /// Answers through a [`crate::receiver::KnowledgeSource`]: prefetch an L1 snapshot, merge the
+    /// four layers within budget, and run at most one deterministic `REPACK` retry before the
+    /// `U4` gate abstains.
+    ///
+    /// A remote error carrying a usable `REPACK` controller (`--external-error`) is recoverable,
+    /// so the gate is deferred for it; a circuit-open / timeout / unreachable server is not, and
+    /// abstains exactly as the offline path does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn answer_with_receiver(
+        &self,
+        query: &str,
+        local_entries: &[crate::neveremem::MemoryEntry],
+        source: &dyn crate::receiver::KnowledgeSource,
+        domains: &[u16],
+        budget_tokens: usize,
+        max_classification: u8,
+        today_iso: Option<&str>,
+        audience_filter: Option<&str>,
+        external_error: Option<&str>,
+        repack_ctrl: Option<&mut crate::repack::RepackController>,
+        cfg: &SwarmConfig,
+    ) -> ExoskeletonOutput {
+        use crate::receiver::RemoteFallbackReason;
+
+        let budget = budget_tokens.max(1);
+        let remote_limit = cfg.topology.max_non_shared_slots().max(1);
+        let active_intentions: Vec<String> = Vec::new();
+
+        let mut fallback_reason: Option<RemoteFallbackReason> = None;
+        let pack = match source.prefetch(query, domains, budget as u16) {
+            Ok(snap) => {
+                let idxs =
+                    snap.select_chunks_for_domains(domains, max_classification, remote_limit);
+                let remote_chunks: Vec<(&crate::l1_cache::CachedChunkMeta, &[[u8; 3]])> = idxs
+                    .iter()
+                    .filter_map(|&i| snap.chunks.get(i))
+                    .map(|meta| (meta, snap.chunk_pixels(meta)))
+                    .collect();
+                crate::l1_cache::merge_four_layers_within_budget(
+                    local_entries,
+                    &remote_chunks,
+                    query,
+                    budget,
+                    max_classification,
+                    today_iso,
+                    audience_filter,
+                )
+            }
+            Err(reason) => {
+                fallback_reason = Some(reason);
+                crate::l1_cache::merge_four_layers_within_budget(
+                    local_entries,
+                    &[],
+                    query,
+                    budget,
+                    max_classification,
+                    today_iso,
+                    audience_filter,
+                )
+            }
+        };
+
+        // A remote error with a usable REPACK controller is recoverable: defer the `U4` gate so
+        // the single-shot `REPACK` retry below gets a chance to refill the empty pack. Only the
+        // remote's own "insufficient evidence" answer qualifies — circuit-open, timeout,
+        // checksum, protocol, and disconnected links stay strictly fail-closed.
+        let repack_deferred = repack_ctrl.is_some()
+            && external_error.is_some()
+            && matches!(
+                fallback_reason,
+                None | Some(RemoteFallbackReason::InsufficientEvidence)
+            );
+        let remote_insufficient = match fallback_reason {
+            Some(reason) => crate::babelea::is_remote_fallback_insufficient(reason),
+            None => true,
+        };
+        if pack.fallback_insufficient && remote_insufficient && !repack_deferred {
+            return Self::u4_abstention(query, 0);
+        }
+
+        let l1_covered_texts: Vec<String> = pack
+            .ordered_items
+            .iter()
+            .map(|(text, _, _, _)| text.clone())
+            .collect();
+        let anchor_coverage = self.l1_anchor_coverage(query, &l1_covered_texts);
+
+        let compiled = self.compile_from_l1_pack(&pack, query);
+        if compiled.slots.is_empty() && !repack_deferred {
+            return Self::u4_abstention(query, 0);
+        }
+        let first = self.execute_compiled(query, compiled, true, cfg);
+
+        let wants_repack = external_error.is_some() || anchor_coverage < Self::REPACK_COVERAGE_FLOOR;
+        if !wants_repack {
+            return first;
+        }
+        let Some(ctrl) = repack_ctrl else {
+            return first;
+        };
+
+        let slow_regs = {
+            let q_px = pack_aligned_rgb3(query);
+            self.engine
+                .model
+                .extract_dual_band_signature(&q_px, &self.slow_coords)
+                .slow_regs
+        };
+        let payload = match external_error {
+            Some(err) => ctrl.detect_on_error(
+                Some(err),
+                anchor_coverage,
+                0.0,
+                query,
+                &active_intentions,
+                &l1_covered_texts,
+                0,
+            ),
+            None => ctrl.detect_stage_boundary(
+                true,
+                &slow_regs[..],
+                query,
+                &active_intentions,
+                &l1_covered_texts,
+            ),
+        };
+        let Some(payload) = payload else {
+            return if repack_deferred {
+                Self::u4_abstention(query, 0)
+            } else {
+                first
+            };
+        };
+
+        // An empty `REPACK` request can never refill anything: answering it would either drop a
+        // valid grounded result or force a spurious `U4` abstention.
+        if payload.ident_keys.is_empty() && payload.spec_texts.is_empty() {
+            return if repack_deferred {
+                Self::u4_abstention(query, 0)
+            } else {
+                first
+            };
+        }
+
+        let snap = match source.repack(
+            payload.event,
+            domains,
+            &payload.ident_keys,
+            &payload.spec_texts,
+            budget as u16,
+        ) {
+            Ok(s) => s,
+            Err(_) => {
+                return if repack_deferred || first.gated {
+                    Self::u4_abstention(query, 0)
+                } else {
+                    first
+                }
+            }
+        };
+
+        // Grounding query for the recovered pack: an `--external-error` query states intent only
+        // ("どう対処すればいいですか？"), so the mechanically extracted error identifiers
+        // (`SQLSTATE 40001`, `CVE-…`, `HTTP_503`, symbols) join it. Without this the repacked
+        // evidence shares no lexical anchor with the query and the `U4` gate still abstains.
+        let grounding_query: String =
+            if external_error.is_some() && !payload.ident_keys.is_empty() {
+                format!("{query} {}", payload.ident_keys.join(" "))
+            } else {
+                query.to_string()
+            };
+
+        let idxs = snap.select_chunks_for_domains(domains, max_classification, remote_limit);
+        let remote_chunks: Vec<(&crate::l1_cache::CachedChunkMeta, &[[u8; 3]])> = idxs
+            .iter()
+            .filter_map(|&i| snap.chunks.get(i))
+            .map(|meta| (meta, snap.chunk_pixels(meta)))
+            .collect();
+        let repacked = crate::l1_cache::merge_four_layers_within_budget(
+            local_entries,
+            &remote_chunks,
+            &grounding_query,
+            budget,
+            max_classification,
+            today_iso,
+            audience_filter,
+        );
+        if repacked.remote_hits == 0 {
+            return if repack_deferred || first.gated {
+                Self::u4_abstention(query, 0)
+            } else {
+                first
+            };
+        }
+        let recompiled = self.compile_from_l1_pack(&repacked, &grounding_query);
+        if recompiled.slots.is_empty() {
+            return if repack_deferred || first.gated {
+                Self::u4_abstention(query, 0)
+            } else {
+                first
+            };
+        }
+        // `execute_compiled` re-forks from a fresh `base_query_state`, so the retry cannot
+        // inherit RNN drift from the first pass.
+        self.execute_compiled(&grounding_query, recompiled, true, cfg)
+    }
+
     fn execute_compiled(
         &self,
         query: &str,
@@ -587,8 +881,9 @@ impl<'a> MinidoraExoskeleton<'a> {
         let active_k = compiled.slots.len().min(n_agents.max(4));
         let total_exec_agents = n_agents.max(active_k);
 
-        let mut agent_states = vec![base_query_state; total_exec_agents];
-        let mut agent_x = vec![[0.0f32; E]; total_exec_agents];
+        // Agent-tile width: one eager tile holds ~1 MiB of pixel state, so the Layer 3 footprint
+        // stays bounded even at 65,536 agents.
+        const AGENT_TILE: usize = 256;
 
         let hw_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -596,80 +891,228 @@ impl<'a> MinidoraExoskeleton<'a> {
             .min(total_exec_agents)
             .min(32);
 
-        if total_exec_agents == 1 || hw_threads <= 1 {
-            for ag in 0..total_exec_agents {
-                let (slot_idx, _, _) = assign_agent_cohort(ag, total_exec_agents, active_k);
-                let ag_noise =
-                    agent_noise_schedule(ag, total_exec_agents, active_k, cfg.noise);
-                agent_x[ag] = model.encode_pixels_unscaled(
-                    &compiled.slots[slot_idx].aligned_pixels,
-                    &mut agent_states[ag],
-                    ag_noise,
-                    cfg.seed.wrapping_add(17),
-                    ag,
+        let mut cohort_x: Vec<[f32; E]> = Vec::with_capacity(active_k);
+        let mut cohort_states: Vec<AgentState> = Vec::with_capacity(active_k);
+
+        if total_exec_agents <= AGENT_TILE {
+            let mut agent_states = vec![base_query_state; total_exec_agents];
+            let mut agent_x = vec![[0.0f32; E]; total_exec_agents];
+
+            if total_exec_agents == 1 || hw_threads <= 1 {
+                for ag in 0..total_exec_agents {
+                    let (slot_idx, _, _) = assign_agent_cohort(ag, total_exec_agents, active_k);
+                    let ag_noise =
+                        agent_noise_schedule(ag, total_exec_agents, active_k, cfg.noise);
+                    agent_x[ag] = model.encode_pixels_unscaled(
+                        &compiled.slots[slot_idx].aligned_pixels,
+                        &mut agent_states[ag],
+                        ag_noise,
+                        cfg.seed.wrapping_add(17),
+                        ag,
+                    );
+                }
+            } else {
+                let chunk_size = total_exec_agents.div_ceil(hw_threads);
+                std::thread::scope(|s| {
+                    for (chunk_idx, (st_chunk, x_chunk)) in agent_states
+                        .chunks_mut(chunk_size)
+                        .zip(agent_x.chunks_mut(chunk_size))
+                        .enumerate()
+                    {
+                        let base_ag = chunk_idx * chunk_size;
+                        let slots_ref = &compiled.slots[..active_k];
+                        let base_noise = cfg.noise;
+                        let seed = cfg.seed;
+                        s.spawn(move || {
+                            for (local_i, (st, xl)) in
+                                st_chunk.iter_mut().zip(x_chunk.iter_mut()).enumerate()
+                            {
+                                let ag = base_ag + local_i;
+                                let (slot_idx, _, _) =
+                                    assign_agent_cohort(ag, total_exec_agents, active_k);
+                                let ag_noise = agent_noise_schedule(
+                                    ag,
+                                    total_exec_agents,
+                                    active_k,
+                                    base_noise,
+                                );
+                                *xl = model.encode_pixels_unscaled(
+                                    &slots_ref[slot_idx].aligned_pixels,
+                                    st,
+                                    ag_noise,
+                                    seed.wrapping_add(17),
+                                    ag,
+                                );
+                            }
+                        });
+                    }
+                });
+            }
+
+            for slot_idx in 0..active_k {
+                let mut grp_x = Vec::new();
+                let mut grp_st = Vec::new();
+                for ag in 0..total_exec_agents {
+                    let (s_i, _, _) = assign_agent_cohort(ag, total_exec_agents, active_k);
+                    if s_i == slot_idx {
+                        grp_x.push(agent_x[ag]);
+                        grp_st.push(agent_states[ag].clone());
+                    }
+                }
+                let (fx, mut fst) = fuse_cohort_states_and_hidden(
+                    &grp_x,
+                    &grp_st,
+                    cfg.comm_rounds,
+                    self.engine.rl_mixer,
                 );
+                if let Some(vl) = self.engine.vocab_layer {
+                    vl.inject_matched_gla_bindings(
+                        model,
+                        &compiled.slots[slot_idx].text,
+                        &mut fst,
+                        1.0,
+                    );
+                }
+                cohort_x.push(fx);
+                cohort_states.push(fst);
             }
         } else {
-            let chunk_size = (total_exec_agents + hw_threads - 1) / hw_threads;
-            std::thread::scope(|s| {
-                for (chunk_idx, (st_chunk, x_chunk)) in agent_states
-                    .chunks_mut(chunk_size)
-                    .zip(agent_x.chunks_mut(chunk_size))
-                    .enumerate()
-                {
-                    let base_ag = chunk_idx * chunk_size;
-                    let slots_ref = &compiled.slots[..active_k];
-                    let base_noise = cfg.noise;
-                    let seed = cfg.seed;
-                    s.spawn(move || {
-                        for (local_i, (st, xl)) in
-                            st_chunk.iter_mut().zip(x_chunk.iter_mut()).enumerate()
-                        {
-                            let ag = base_ag + local_i;
-                            let (slot_idx, _, _) =
-                                assign_agent_cohort(ag, total_exec_agents, active_k);
-                            let ag_noise = agent_noise_schedule(
-                                ag,
-                                total_exec_agents,
-                                active_k,
-                                base_noise,
-                            );
-                            *xl = model.encode_pixels_unscaled(
-                                &slots_ref[slot_idx].aligned_pixels,
-                                st,
-                                ag_noise,
-                                seed.wrapping_add(17),
-                                ag,
-                            );
-                        }
-                    });
-                }
-            });
-        }
+            // Tiled path: encode and fuse `AGENT_TILE`-wide agent tiles, then fold the tile
+            // results into the cohort accumulators weighted by agent count. No full-length agent
+            // vector is ever allocated. `AgentState::add_scaled` accumulates the PNRLM4 layers,
+            // the lag-aligned Conv1d history and the GLA associative KV matrices, so a 3.42M
+            // PNRLM4 and an 8.17M GLA model run identically.
+            let tiles = total_exec_agents.div_ceil(AGENT_TILE);
+            let tile_threads = hw_threads.min(tiles).max(1);
+            let tiles_per_thread = tiles.div_ceil(tile_threads);
+            let slots_ref = &compiled.slots[..active_k];
+            let base_noise = cfg.noise;
+            let seed = cfg.seed.wrapping_add(17);
+            let comm_rounds = cfg.comm_rounds;
+            let rl = self.engine.rl_mixer;
 
-        let mut cohort_x = Vec::with_capacity(active_k);
-        let mut cohort_states = Vec::with_capacity(active_k);
-        for slot_idx in 0..active_k {
-            let mut grp_x = Vec::new();
-            let mut grp_st = Vec::new();
+            // Exact agent count per cohort, so every accumulated tile result is normalised
+            // without a second pass over the fused states.
+            let mut cohort_count = vec![0usize; active_k];
             for ag in 0..total_exec_agents {
-                let (s_i, _, _) = assign_agent_cohort(ag, total_exec_agents, active_k);
-                if s_i == slot_idx {
-                    grp_x.push(agent_x[ag]);
-                    grp_st.push(agent_states[ag].clone());
+                let (slot_idx, _, _) = assign_agent_cohort(ag, total_exec_agents, active_k);
+                cohort_count[slot_idx] += 1;
+            }
+
+            type TilePart = (usize, usize, [f32; E], AgentState);
+            let run_tile = |tile: usize, initial: &AgentState| -> Vec<TilePart> {
+                let start = tile * AGENT_TILE;
+                let end = (start + AGENT_TILE).min(total_exec_agents);
+                let len = end - start;
+                let mut tile_states = vec![initial.clone(); len];
+                let mut tile_x = vec![[0.0f32; E]; len];
+                for (local_i, (st, xl)) in
+                    tile_states.iter_mut().zip(tile_x.iter_mut()).enumerate()
+                {
+                    let ag = start + local_i;
+                    let (slot_idx, _, _) = assign_agent_cohort(ag, total_exec_agents, active_k);
+                    let ag_noise =
+                        agent_noise_schedule(ag, total_exec_agents, active_k, base_noise);
+                    *xl = model.encode_pixels_unscaled(
+                        &slots_ref[slot_idx].aligned_pixels,
+                        st,
+                        ag_noise,
+                        seed,
+                        ag,
+                    );
+                }
+                let mut fused: Vec<TilePart> = Vec::with_capacity(active_k);
+                for k in 0..active_k {
+                    if cohort_count[k] == 0 {
+                        continue;
+                    }
+                    let mut grp_x: Vec<[f32; E]> = Vec::with_capacity(len);
+                    let mut grp_st: Vec<AgentState> = Vec::with_capacity(len);
+                    for local_i in 0..len {
+                        let ag = start + local_i;
+                        let (s_i, _, _) = assign_agent_cohort(ag, total_exec_agents, active_k);
+                        if s_i == k {
+                            grp_x.push(tile_x[local_i]);
+                            grp_st.push(tile_states[local_i].clone());
+                        }
+                    }
+                    if grp_x.is_empty() {
+                        continue;
+                    }
+                    let (fx, fst) = fuse_cohort_states_and_hidden(&grp_x, &grp_st, comm_rounds, rl);
+                    fused.push((k, grp_x.len(), fx, fst));
+                }
+                fused
+            };
+
+            let mut parts: Vec<Vec<TilePart>> = Vec::new();
+            if tile_threads <= 1 || tiles <= 1 {
+                for tile in 0..tiles {
+                    parts.push(run_tile(tile, &base_query_state));
+                }
+            } else {
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(tile_threads);
+                    for tid in 0..tile_threads {
+                        let first = tid * tiles_per_thread;
+                        let last = (first + tiles_per_thread).min(tiles);
+                        if first >= last {
+                            continue;
+                        }
+                        let tile_fn = &run_tile;
+                        let mine = base_query_state.clone();
+                        handles.push(s.spawn(move || {
+                            let mut local: Vec<TilePart> = Vec::new();
+                            for tile in first..last {
+                                local.extend(tile_fn(tile, &mine));
+                            }
+                            local
+                        }));
+                    }
+                    for h in handles {
+                        if let Ok(local) = h.join() {
+                            parts.push(local);
+                        }
+                    }
+                });
+            }
+
+            let mut acc_x = vec![[0.0f32; E]; active_k];
+            let mut acc_states: Vec<AgentState> =
+                (0..active_k).map(|_| AgentState::new()).collect();
+            for part in parts {
+                for (k, count, fx, fst) in part {
+                    let share = if cohort_count[k] == 0 {
+                        0.0
+                    } else {
+                        count as f32 / cohort_count[k] as f32
+                    };
+                    if share == 0.0 {
+                        continue;
+                    }
+                    for d in 0..E {
+                        acc_x[k][d] = share.mul_add(fx[d], acc_x[k][d]);
+                    }
+                    acc_states[k].add_scaled(share, &fst);
                 }
             }
-            let (fx, mut fst) = fuse_cohort_states_and_hidden(
-                &grp_x,
-                &grp_st,
-                cfg.comm_rounds,
-                self.engine.rl_mixer,
-            );
-            if let Some(vl) = self.engine.vocab_layer {
-                vl.inject_matched_gla_bindings(model, &compiled.slots[slot_idx].text, &mut fst, 1.0);
+            for k in 0..active_k {
+                if cohort_count[k] == 0 {
+                    cohort_x.push(null_x);
+                    cohort_states.push(null_state.clone());
+                    continue;
+                }
+                if let Some(vl) = self.engine.vocab_layer {
+                    vl.inject_matched_gla_bindings(
+                        model,
+                        &compiled.slots[k].text,
+                        &mut acc_states[k],
+                        1.0,
+                    );
+                }
+                cohort_x.push(acc_x[k]);
+                cohort_states.push(acc_states[k].clone());
             }
-            cohort_x.push(fx);
-            cohort_states.push(fst);
         }
 
         let mut raw_logits = Vec::with_capacity(active_k);
@@ -2054,4 +2497,334 @@ fn l2_distance_256(a: &[f32; E], b: &[f32; E]) -> f32 {
         sq += diff * diff;
     }
     sq.sqrt()
+}
+
+// ---------------------------------------------------------------------------
+// Shared deterministic text primitives (L2 `.bshard` builder + L1 four-layer packer)
+// ---------------------------------------------------------------------------
+//
+// `neveremem` keeps its retrieval primitives private (upstream `v0.8.0` boundary);
+// the L2 shard builder (`dataset_server`) and the L1 four-layer packer (`l1_cache`)
+// need the identical deterministic tokenizer, sentence splitter, BM25 scorer, and
+// digit/negation-safe dedup signature. They are defined exactly once, here, next to
+// `extract_content_units`, and both modules import them instead of carrying copies.
+
+#[inline]
+fn is_hiragana(c: char) -> bool {
+    ('\u{3040}'..='\u{309F}').contains(&c)
+}
+
+#[inline]
+fn is_jp_stop_bigram(bi: &str) -> bool {
+    matches!(bi, "こと" | "もの" | "ため" | "これ" | "それ" | "よう")
+}
+
+/// Snake/camel/Pascal boundary split used by [`tokenize_search`].
+pub fn split_camel_case(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() <= 1 {
+        return vec![s];
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let curr = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let is_boundary = ((prev.is_ascii_lowercase() || prev.is_ascii_digit())
+            && curr.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase()
+                && curr.is_ascii_uppercase()
+                && next.is_some_and(|n| n.is_ascii_lowercase()));
+        if is_boundary {
+            parts.push(&s[start..i]);
+            start = i;
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Deterministic suffix stripping for English search terms.
+pub fn stem_en_lite(w: &str) -> String {
+    if w.len() <= 3 {
+        return w.to_string();
+    }
+    if w.len() > 4 && (w.ends_with("ies") || w.ends_with("ied")) {
+        return format!("{}y", &w[..w.len() - 3]);
+    }
+    for suf in [
+        "ingly", "ation", "ment", "ness", "ings", "ing", "ed", "es", "ly", "er", "s",
+    ] {
+        if w.len() > suf.len() + 2 && w.ends_with(suf) {
+            return w[..w.len() - suf.len()].to_string();
+        }
+    }
+    w.to_string()
+}
+
+/// Deterministic ASCII + Japanese script tokenizer shared by the shard builder and the
+/// four-layer packer: ASCII runs are camel-split and lightly stemmed, CJK runs contribute
+/// script-homogeneous bigrams plus single kanji (the same rule `neveremem` retrieval uses).
+pub fn tokenize_search(text: &str) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Script {
+        Kanji,
+        Katakana,
+        Hiragana,
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_buf: Vec<char> = Vec::new();
+    let mut cjk_script: Option<Script> = None;
+
+    fn flush_ascii(buf: &mut String, out: &mut Vec<String>) {
+        if buf.is_empty() {
+            return;
+        }
+        let parts: Vec<&str> = split_camel_case(buf).to_vec();
+        if parts.len() > 1 {
+            for p in &parts {
+                out.push(stem_en_lite(&p.to_ascii_lowercase()));
+            }
+            out.push(stem_en_lite(&buf.to_ascii_lowercase()));
+        } else {
+            out.push(stem_en_lite(&buf.to_ascii_lowercase()));
+        }
+        buf.clear();
+    }
+    fn flush_cjk(buf: &mut Vec<char>, script: &mut Option<Script>, out: &mut Vec<String>) {
+        if buf.len() == 1 {
+            out.push(buf[0].to_string());
+        } else if buf.len() >= 2 {
+            for w in buf.windows(2) {
+                let bi: String = w.iter().collect();
+                if !is_jp_stop_bigram(&bi) {
+                    out.push(bi);
+                }
+            }
+            for &ch in buf.iter() {
+                if is_kanji(ch) {
+                    out.push(ch.to_string());
+                }
+            }
+        }
+        buf.clear();
+        *script = None;
+    }
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk_buf, &mut cjk_script, &mut out);
+            ascii_buf.push(ch);
+            continue;
+        }
+        let next_script = if is_kanji(ch) {
+            Some(Script::Kanji)
+        } else if is_katakana(ch) {
+            Some(Script::Katakana)
+        } else if is_hiragana(ch) {
+            Some(Script::Hiragana)
+        } else {
+            None
+        };
+        match next_script {
+            Some(sc) => {
+                flush_ascii(&mut ascii_buf, &mut out);
+                if cjk_script.is_some() && cjk_script != Some(sc) {
+                    flush_cjk(&mut cjk_buf, &mut cjk_script, &mut out);
+                }
+                cjk_script = Some(sc);
+                cjk_buf.push(ch);
+            }
+            None => {
+                flush_ascii(&mut ascii_buf, &mut out);
+                flush_cjk(&mut cjk_buf, &mut cjk_script, &mut out);
+            }
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut out);
+    flush_cjk(&mut cjk_buf, &mut cjk_script, &mut out);
+    out
+}
+
+/// Clauses of a memory body, split on line breaks and terminal punctuation.
+pub fn split_clean_sentences(body: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in body.chars() {
+        if ch == '\n' {
+            let t = cur.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+            cur.clear();
+            continue;
+        }
+        cur.push(ch);
+        if matches!(ch, '。' | '！' | '？' | '!' | '?') {
+            let t = cur.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+            cur.clear();
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// Fraction of query terms present in one clause (`1.0` when the query has no terms).
+pub fn sentence_overlap_score(sent: &str, q_terms: &[String]) -> f64 {
+    if q_terms.is_empty() {
+        return 1.0;
+    }
+    let s_terms: std::collections::HashSet<String> = tokenize_search(sent).into_iter().collect();
+    let hits = q_terms.iter().filter(|qt| s_terms.contains(*qt)).count();
+    hits as f64 / (q_terms.len() as f64)
+}
+
+/// Digit- and negation-safe near-duplicate signature (stems + digit runs + negation marks).
+#[derive(Clone, Debug)]
+pub struct DedupSignature {
+    pub stems: std::collections::BTreeSet<String>,
+    pub digits: std::collections::BTreeSet<String>,
+    pub negations: std::collections::BTreeSet<String>,
+}
+
+impl DedupSignature {
+    pub fn from_text(s: &str) -> Self {
+        let mut stems: std::collections::BTreeSet<String> =
+            tokenize_search(s).into_iter().collect();
+        if stems.is_empty() {
+            stems.insert(s.trim().to_ascii_lowercase());
+        }
+        let mut digits = std::collections::BTreeSet::new();
+        let mut cur_num = String::new();
+        for ch in s.chars() {
+            if ch.is_ascii_digit() {
+                cur_num.push(ch);
+            } else if !cur_num.is_empty() {
+                digits.insert(std::mem::take(&mut cur_num));
+            }
+        }
+        if !cur_num.is_empty() {
+            digits.insert(cur_num);
+        }
+        let lower = s.to_ascii_lowercase();
+        let mut negations = std::collections::BTreeSet::new();
+        for pat in [" not ", " never ", " no ", "ない", "ません", "ず", "未", "非", "不"] {
+            if lower.contains(pat) || s.contains(pat) {
+                negations.insert(pat.trim().to_string());
+            }
+        }
+        Self {
+            stems,
+            digits,
+            negations,
+        }
+    }
+}
+
+/// Whether `cand` paraphrases something already in `pool` (numeric/negation contrasts never collapse).
+pub fn is_near_duplicate(cand: &DedupSignature, pool: &[DedupSignature]) -> bool {
+    for prev in pool {
+        if !cand.digits.is_empty() && !prev.digits.is_empty() && cand.digits != prev.digits {
+            continue;
+        }
+        if cand.negations != prev.negations {
+            continue;
+        }
+        let inter = cand.stems.intersection(&prev.stems).count();
+        let denom = cand.stems.len().min(prev.stems.len()).max(1);
+        if (inter as f64) / (denom as f64) >= 0.88 {
+            return true;
+        }
+    }
+    false
+}
+
+/// BM25 (`k1 = 1.2`, `b = 0.75`) over memory entries with one-hop `related` propagation.
+pub fn score_entries_bm25(
+    entries: &[&crate::neveremem::MemoryEntry],
+    query: &str,
+) -> std::collections::HashMap<String, f64> {
+    let mut scores = std::collections::HashMap::new();
+    let q_terms = tokenize_search(query);
+    if entries.is_empty() || q_terms.is_empty() {
+        return scores;
+    }
+    let n_docs = entries.len() as f64;
+    let mut doc_tfs: Vec<std::collections::HashMap<String, usize>> =
+        Vec::with_capacity(entries.len());
+    let mut doc_lens: Vec<usize> = Vec::with_capacity(entries.len());
+    let mut df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for e in entries {
+        let mut combined = e.body.clone();
+        for kw in &e.keywords {
+            combined.push(' ');
+            combined.push_str(kw);
+        }
+        if !e.event_date.is_empty() {
+            combined.push(' ');
+            combined.push_str(&e.event_date);
+        }
+        let toks = tokenize_search(&combined);
+        doc_lens.push(toks.len().max(1));
+        let mut tf: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for t in toks {
+            *tf.entry(t.clone()).or_insert(0) += 1;
+            if seen.insert(t.clone()) {
+                *df.entry(t).or_insert(0) += 1;
+            }
+        }
+        doc_tfs.push(tf);
+    }
+
+    let avgdl = (doc_lens.iter().sum::<usize>() as f64 / n_docs).max(1.0);
+    let k1 = 1.2f64;
+    let b = 0.75f64;
+    let mut base_scores = vec![0.0f64; entries.len()];
+    for (idx, tf_map) in doc_tfs.iter().enumerate() {
+        let dl = doc_lens[idx] as f64;
+        let mut s = 0.0f64;
+        for qt in &q_terms {
+            if let Some(&f) = tf_map.get(qt) {
+                let doc_freq = df.get(qt).copied().unwrap_or(1) as f64;
+                let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
+                let num = (f as f64) * (k1 + 1.0);
+                let den = (f as f64) + k1 * (1.0 - b + b * dl / avgdl);
+                s += idf * (num / den);
+            }
+        }
+        base_scores[idx] = s;
+    }
+
+    let id_to_idx: std::collections::HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.id.as_str(), i))
+        .collect();
+    let mut final_scores = base_scores.clone();
+    for (idx, e) in entries.iter().enumerate() {
+        if base_scores[idx] > 0.0 {
+            for rel_id in &e.related {
+                if let Some(&target_i) = id_to_idx.get(rel_id.as_str()) {
+                    final_scores[target_i] += 0.25 * base_scores[idx];
+                }
+            }
+        }
+    }
+    for (idx, e) in entries.iter().enumerate() {
+        if final_scores[idx] > 0.0 {
+            scores.insert(e.id.clone(), final_scores[idx]);
+        }
+    }
+    scores
 }

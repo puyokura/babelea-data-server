@@ -366,3 +366,55 @@ fn skip_any_json_val(b: &[u8], mut i: usize) -> Result<usize, String> {
         _ => Ok(parse_raw_token(b, i).1),
     }
 }
+
+/// Maps a `KnowledgeSource` fallback reason onto the canonical `U4` insufficiency tuple so the
+/// gate stays byte-identical to the local `babelea pipe` insufficiency path.
+pub fn remote_fallback_pack_and_confidence(
+    _reason: crate::receiver::RemoteFallbackReason,
+) -> (&'static str, &'static str) {
+    (INSUFFICIENT_MARKER, "insufficient")
+}
+
+/// Returns `true` when a remote fallback reason must abstain (`U4`) instead of answering.
+///
+/// Every fallback reason abstains: a circuit-open breaker, a timed-out request, a dead link, a
+/// checksum mismatch, and a remote that answered "insufficient evidence" all leave the decoder
+/// without grounded L2 evidence, so the gate must fail closed rather than invent an answer.
+pub fn is_remote_fallback_insufficient(reason: crate::receiver::RemoteFallbackReason) -> bool {
+    let (pack, conf) = remote_fallback_pack_and_confidence(reason);
+    is_gated_insufficient(pack, conf)
+}
+
+/// Answers a query grounded on a [`crate::receiver::KnowledgeSource`] (L1 snapshot + four-layer
+/// merge + deterministic single-shot `REPACK` retry), bridging
+/// [`crate::exoskeleton::MinidoraExoskeleton::answer_with_receiver`].
+#[allow(clippy::too_many_arguments)]
+pub fn answer_babelea_with_receiver(
+    engine: &SwarmEngine<'_>,
+    query: &str,
+    local_entries: &[crate::neveremem::MemoryEntry],
+    source: &dyn crate::receiver::KnowledgeSource,
+    domains: &[u16],
+    budget_tokens: usize,
+    max_classification: u8,
+    today_iso: Option<&str>,
+    audience_filter: Option<&str>,
+    external_error: Option<&str>,
+    repack_ctrl: Option<&mut crate::repack::RepackController>,
+    cfg: &SwarmConfig,
+) -> crate::exoskeleton::ExoskeletonOutput {
+    let exo = MinidoraExoskeleton::new(engine, MinidoraTuningProfile::default());
+    exo.answer_with_receiver(
+        query,
+        local_entries,
+        source,
+        domains,
+        budget_tokens,
+        max_classification,
+        today_iso,
+        audience_filter,
+        external_error,
+        repack_ctrl,
+        cfg,
+    )
+}

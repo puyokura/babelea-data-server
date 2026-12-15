@@ -3,13 +3,19 @@
 //! (`N = 1 .. ∞`) powered by a built-in **Neveremem 100-token deterministic memory engine**
 //! for 100% frozen `summerAIO/minidora` (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
 
+pub mod audio;
 pub mod babelea;
 pub mod code_ast;
+pub mod dataset_server;
 pub mod engram;
 pub mod exoskeleton;
+pub mod l1_cache;
+pub mod net_proto;
 pub mod neveremem;
 pub mod pnrlm4;
 pub mod reasoning;
+pub mod receiver;
+pub mod repack;
 pub mod safetensors;
 pub mod stigmergy;
 pub mod swarm;
@@ -384,8 +390,10 @@ depth: surface
             .iter()
             .any(|s| s.role == SlotRole::Intention));
 
-        let mut cfg = SwarmConfig::default();
-        cfg.topology = SwarmTopology::parse("17").unwrap();
+        let cfg = SwarmConfig {
+            topology: SwarmTopology::parse("17").unwrap(),
+            ..SwarmConfig::default()
+        };
 
         let loc_ans = exo.answer_injection("傘はどこにありますか？", &inj, &cfg);
         assert!(
@@ -618,8 +626,10 @@ depth: surface
 
         let engine = SwarmEngine::new(&model, None);
         let exo = MinidoraExoskeleton::new_hybrid(&engine, MinidoraTuningProfile::default());
-        let mut cfg = SwarmConfig::default();
-        cfg.topology = SwarmTopology::parse("7").unwrap();
+        let cfg = SwarmConfig {
+            topology: SwarmTopology::parse("7").unwrap(),
+            ..SwarmConfig::default()
+        };
 
         let ans = exo.answer_raw_pack(
             "本番環境はどこで動いていますか？",
@@ -630,5 +640,674 @@ depth: surface
         );
         assert!(!ans.gated);
         assert!(ans.answer.contains("東京リージョン"), "got: {}", ans.answer);
+    }
+
+    // -------------------------------------------------------------------------
+    // L2 knowledge server + L1 representative receiver integration (`v0.8.0`)
+    // -------------------------------------------------------------------------
+
+    use super::babelea::{answer_babelea_with_receiver, is_remote_fallback_insufficient};
+    use super::dataset_server::{
+        build_shard_bytes, DatasetServer, LoadedShard, ServerConfig, ServerHandle, ShardBuildInput,
+        ShardRegistryHandle,
+    };
+    use super::l1_cache::{
+        merge_four_layers_within_budget, CachedChunkMeta, L1CacheSnapshot, L1HotCache,
+        L1MergedPack,
+    };
+    use super::net_proto::VocabTriggerId;
+    use super::receiver::{
+        KnowledgeSource, OfflineKnowledgeSource, ReceiverConfig, RemoteFallbackReason,
+        RepresentativeReceiver,
+    };
+    use super::repack::{RepackConfig, RepackController};
+    use super::neveremem::MemoryEntry;
+    use super::swarm::DEFAULT_TREE_FANOUT;
+    use super::engram;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const L2_PROBE_DOMAIN: u16 = 7;
+
+    fn l2_shard_input(text: &str, doc_id: &str) -> ShardBuildInput {
+        ShardBuildInput {
+            text: text.to_string(),
+            keywords: vec![doc_id.to_string()],
+            role: SlotRole::CurrentFact,
+            access_tier: 0,
+            doc_id: doc_id.to_string(),
+        }
+    }
+
+    fn l2_shard_bytes(domain: u16, epoch: u32, docs: &[(&str, &str)]) -> Vec<u8> {
+        let inputs: Vec<ShardBuildInput> = docs
+            .iter()
+            .map(|(text, id)| l2_shard_input(text, id))
+            .collect();
+        let (bytes, _stats) = build_shard_bytes(domain, epoch, &inputs).expect("build shard bytes");
+        assert!(!bytes.is_empty());
+        bytes
+    }
+
+    fn l2_start_server(
+        bytes: Vec<u8>,
+        compress: bool,
+    ) -> (ServerHandle, RepresentativeReceiver) {
+        let shard = Arc::new(LoadedShard::load_from_bytes(&bytes).expect("load shard"));
+        let registry = ShardRegistryHandle::from_shards(1, vec![shard]);
+        let scfg = ServerConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            compress_responses: compress,
+            ..ServerConfig::default()
+        };
+        let handle = DatasetServer::start(scfg, registry).expect("start dataset server");
+        let rcfg = ReceiverConfig {
+            addr: handle.local_addr().to_string(),
+            ..ReceiverConfig::default()
+        };
+        let receiver = RepresentativeReceiver::start(rcfg);
+        (handle, receiver)
+    }
+
+    fn l2_wait_prefetch(
+        receiver: &RepresentativeReceiver,
+        query: &str,
+        domains: &[u16],
+        budget: u16,
+    ) -> Arc<L1CacheSnapshot> {
+        for _attempt in 0..40 {
+            if let Ok(snap) = receiver.prefetch(query, domains, budget) {
+                return snap;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("prefetch did not succeed within 40 attempts");
+    }
+
+    fn l2_memory_entry(markdown: &str) -> MemoryEntry {
+        parse_entry_markdown(markdown, Path::new("e1.md")).expect("parse memory entry")
+    }
+
+    fn l2_flip_one_bit(raw: &[u8]) -> Vec<u8> {
+        let mut broken = raw.to_vec();
+        let mid = broken.len() / 2;
+        broken[mid] ^= 0x01;
+        broken
+    }
+
+    /// A `KnowledgeSource` whose prefetch answers "insufficient evidence" (the remote `U4`
+    /// flag) while `repack` can still ground on the shard.
+    struct InsufficientPrefetchSource {
+        shard: Arc<LoadedShard>,
+        empty: Arc<L1CacheSnapshot>,
+    }
+
+    impl InsufficientPrefetchSource {
+        fn new(bytes: &[u8]) -> Self {
+            Self {
+                shard: Arc::new(LoadedShard::load_from_bytes(bytes).expect("load shard")),
+                empty: Arc::new(L1CacheSnapshot::empty()),
+            }
+        }
+    }
+
+    impl KnowledgeSource for InsufficientPrefetchSource {
+        fn current_snapshot(&self) -> Arc<L1CacheSnapshot> {
+            Arc::clone(&self.empty)
+        }
+
+        fn read_snapshot_wait_free(
+            &self,
+            local_cache: &mut Arc<L1CacheSnapshot>,
+        ) -> Arc<L1CacheSnapshot> {
+            *local_cache = Arc::clone(&self.empty);
+            Arc::clone(&self.empty)
+        }
+
+        fn prefetch(
+            &self,
+            _query: &str,
+            _domains: &[u16],
+            _budget: u16,
+        ) -> Result<Arc<L1CacheSnapshot>, RemoteFallbackReason> {
+            Err(RemoteFallbackReason::InsufficientEvidence)
+        }
+
+        fn try_trigger_async(&self, _vocab_ids: &[VocabTriggerId], _active_domain: u16) {}
+
+        fn repack(
+            &self,
+            _event: super::net_proto::RepackEvent,
+            _domains: &[u16],
+            ident_keys: &[String],
+            spec_texts: &[String],
+            budget: u16,
+        ) -> Result<Arc<L1CacheSnapshot>, RemoteFallbackReason> {
+            let (chunks, _epoch) = self
+                .shard
+                .search_repack(ident_keys, spec_texts, 3, 8, u32::from(budget));
+            if chunks.is_empty() {
+                return Err(RemoteFallbackReason::ZeroHits);
+            }
+            let mut hot = L1HotCache::with_default_limits();
+            hot.insert_chunks(&chunks, 1, true);
+            Ok(hot.build_snapshot())
+        }
+    }
+
+    #[test]
+    fn test_l2_e2e_rgb3_alignment_lzss_tcp_l1_roundtrip() {
+        let bytes = l2_shard_bytes(
+            L2_PROBE_DOMAIN,
+            1,
+            &[
+                ("東京データセンターの遅延は2.4msである。", "doc-tokyo"),
+                ("APIゲートウェイはポート9470で待機する。", "doc-gateway"),
+            ],
+        );
+        let (handle, receiver) = l2_start_server(bytes, true);
+        let snap = l2_wait_prefetch(&receiver, "東京データセンターの遅延", &[L2_PROBE_DOMAIN], 256);
+        assert!(!snap.chunks.is_empty(), "snapshot must carry chunks");
+
+        let mut joined = String::new();
+        for meta in &snap.chunks {
+            let pixels = snap.chunk_pixels(meta);
+            assert!(!pixels.is_empty(), "each chunk must expose rgb3 pixels");
+            let mut raw = Vec::with_capacity(pixels.len() * 3);
+            for px in pixels {
+                raw.extend_from_slice(px);
+            }
+            let decoded = String::from_utf8(raw).expect("chunk pixels must be valid UTF-8");
+            let cached = snap.chunk_text(meta);
+            assert_eq!(
+                decoded.trim_end(),
+                cached.trim_end(),
+                "rgb3 lzss roundtrip must be lossless"
+            );
+            assert!(!cached.is_empty());
+            joined.push_str(&cached);
+        }
+        assert!(joined.contains("東京データセンター") || joined.contains("2.4ms"));
+
+        let model = dummy_frozen_minidora();
+        let engine = SwarmEngine::new(&model, None);
+        let cfg = SwarmConfig {
+            max_pixels: 6,
+            ..SwarmConfig::default()
+        };
+        let out = answer_babelea_with_receiver(
+            &engine,
+            "東京データセンターの遅延は何msか",
+            &[],
+            &receiver as &dyn KnowledgeSource,
+            &[L2_PROBE_DOMAIN],
+            256,
+            3,
+            None,
+            None,
+            None,
+            None,
+            &cfg,
+        );
+        assert!(!out.gated, "grounded remote answer must not be gated");
+        assert!(out.answer.contains("2.4ms") || out.answer.contains("東京データセンター"));
+        assert!(out.used_tokens > 0);
+
+        receiver.shutdown();
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_l2_e2e_four_layer_budget_100_and_conflict_preservation() {
+        let local = vec![
+            l2_memory_entry(
+                "---\nid: c1\ntype: fact\nsubject: self\nupdated: 2026-12-14\nsalience: 5\nstatus: active\nrelated: []\ndepth: core\n---\n現在の作業対象は郷土博物館の入館料改定である。\n",
+            ),
+            l2_memory_entry(
+                "---\nid: r1\ntype: fact\nsubject: world\nupdated: 2026-12-14\nsalience: 4\nstatus: active\nrelated: []\ndepth: surface\n---\n過去の議論では入館料は4ドルであった。\n",
+            ),
+            l2_memory_entry(
+                "---\nid: i1\ntype: intention\nsubject: self\nupdated: 2026-12-14\nsalience: 5\nstatus: active\nrelated: []\ndepth: surface\n---\n入館料が4ドルか8ドルかを確定させる必要がある。\n",
+            ),
+        ];
+
+        let budget_tokens = 100usize;
+        let bytes = l2_shard_bytes(
+            L2_PROBE_DOMAIN,
+            1,
+            &[
+                ("博物館の入館料は4ドルである。", "doc-fee-4"),
+                ("博物館の入館料は8ドルである。", "doc-fee-8"),
+            ],
+        );
+        let (handle, receiver) = l2_start_server(bytes, false);
+        let snap = l2_wait_prefetch(&receiver, "博物館の入館料は何ドルか", &[L2_PROBE_DOMAIN], 256);
+
+        let picked = snap.select_chunks_for_domains(&[L2_PROBE_DOMAIN], 3, 4);
+        assert!(!picked.is_empty(), "remote chunks must be selectable");
+        let remote: Vec<(&CachedChunkMeta, &[[u8; 3]])> = picked
+            .iter()
+            .filter_map(|idx| snap.chunks.get(*idx))
+            .map(|meta| (meta, snap.chunk_pixels(meta)))
+            .collect();
+        assert!(!remote.is_empty());
+
+        let merged: L1MergedPack = merge_four_layers_within_budget(
+            &local,
+            &remote,
+            "博物館の入館料は何ドルか",
+            budget_tokens,
+            3,
+            None,
+            None,
+        );
+        assert!(
+            merged.used_tokens <= budget_tokens,
+            "budget must be respected"
+        );
+        assert!(!merged.core_fused.is_empty());
+
+        for label in ["記憶:", "根拠:", "[CURRENT]", "[PAST]"] {
+            assert!(!merged.core_fused.contains(label), "core_fused leaked meta label");
+            assert!(
+                !merged.ordered_items.iter().any(|(t, _, _, _)| t.contains(label)),
+                "ordered_items leaked meta label"
+            );
+        }
+        assert!(merged
+            .ordered_items
+            .iter()
+            .any(|(t, _, _, _)| t.contains("4ドル")));
+        assert!(merged
+            .ordered_items
+            .iter()
+            .any(|(t, _, _, _)| t.contains("8ドル")));
+        assert!(estimate_o200k_tokens(&merged.core_fused) > 0);
+
+        receiver.shutdown();
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_l2_e2e_onthefly_trigger_hot_slot_and_zero_rtt_miss() {
+        let bytes = l2_shard_bytes(
+            L2_PROBE_DOMAIN,
+            1,
+            &[("ホットスロットのトリガは即時応答する。", "doc-hot")],
+        );
+        let (handle, receiver) = l2_start_server(bytes, false);
+        let snap = l2_wait_prefetch(&receiver, "ホットスロットのトリガ", &[L2_PROBE_DOMAIN], 128);
+
+        let trigger = VocabTriggerId::from_content_unit("ホットスロットのトリガ");
+        let mut indices: Vec<usize> = Vec::new();
+        let started = Instant::now();
+        snap.lookup_triggers(std::slice::from_ref(&trigger), None, &mut indices);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "trigger lookup must stay under 5ms, measured {elapsed:?}"
+        );
+
+        let model = dummy_frozen_minidora();
+        let engine = SwarmEngine::new(&model, None);
+        let cfg = SwarmConfig {
+            max_pixels: 6,
+            ..SwarmConfig::default()
+        };
+        let evidence = vec![("ホットスロットのトリガは即時応答する。".to_string(), true)];
+        let answer = engine.generate_grounded_with_l1(
+            "ホットスロットのトリガは即時応答する。",
+            &evidence,
+            "ホットスロットのトリガ",
+            &cfg,
+            0.25,
+            Some(&receiver as &dyn KnowledgeSource),
+            L2_PROBE_DOMAIN,
+        );
+        assert!(!answer.is_empty());
+
+        // Engram hot-slot injection accepts a fresh fact, rejects a duplicate of it.
+        let mut cursor = engram::ByteEngramCursor::build(
+            &model,
+            "ホットスロットのトリガ",
+            &evidence,
+            None,
+            0.25,
+        );
+        assert!(cursor.inject_hot_slot(
+            "新事実A".to_string(),
+            vec![[1, 2, 3], [4, 5, 6]],
+            65_535,
+            true
+        ));
+        assert!(!cursor.inject_hot_slot("新事実A".to_string(), vec![[9, 9, 9]], 65_535, true));
+        assert!(!cursor.inject_hot_slot("空".to_string(), Vec::new(), 65_535, true));
+
+        let offline = OfflineKnowledgeSource::new();
+        let miss_started = Instant::now();
+        offline.try_trigger_async(&[VocabTriggerId::from_content_unit("test")], 1);
+        let miss_elapsed = miss_started.elapsed();
+        assert!(
+            miss_elapsed < Duration::from_millis(5),
+            "offline miss must return immediately, measured {miss_elapsed:?}"
+        );
+
+        receiver.shutdown();
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_l2_e2e_deterministic_repack_on_error_and_clean_refork() {
+        let bytes = l2_shard_bytes(
+            L2_PROBE_DOMAIN,
+            1,
+            &[(
+                "error[E0412]はcrate::widget::MyCustomWidgetの未インポートが原因である。",
+                "doc-e0412",
+            )],
+        );
+        let (handle, receiver) = l2_start_server(bytes, false);
+        let snap = l2_wait_prefetch(&receiver, "MyCustomWidgetの未インポート", &[L2_PROBE_DOMAIN], 256);
+        assert!(!snap.chunks.is_empty());
+
+        let noisy_log = concat!(
+            "   Compiling demo v0.1.0\n",
+            "error[E0412]: cannot find type MyCustomWidget in this scope\n",
+            "  --> src/main.rs:3:17\n",
+            "   |\n",
+            " 3 |     let w: MyCustomWidget = MyCustomWidget::default();\n",
+            "   |            ^^^^^^^^^^^^^ not found in this scope\n",
+            "   |\n",
+            "   = help: consider importing crate::widget::MyCustomWidget\n",
+            "\n",
+            "error: aborting due to 1 previous error\n",
+        );
+
+        let keys = crate::repack::extract_ident_keys(noisy_log);
+        assert!(keys.len() <= 16, "ident key extraction must be capped at 16");
+        assert!(
+            keys.iter().any(|k| k.contains("E0412"))
+                || keys.iter().any(|k| k.contains("MyCustomWidget"))
+        );
+
+        let covered = vec!["crate::widget::MyCustomWidget".to_string()];
+        let specs = crate::repack::extract_missing_spec_texts(
+            "MyCustomWidgetの未インポートを直す",
+            &[],
+            noisy_log,
+            &covered,
+        );
+        assert!(specs.len() <= 8, "missing spec extraction must be capped at 8");
+
+        let model = dummy_frozen_minidora();
+        let engine = SwarmEngine::new(&model, None);
+        let cfg = SwarmConfig::default();
+        let mut controller = RepackController::new(RepackConfig::default());
+        let out = answer_babelea_with_receiver(
+            &engine,
+            "MyCustomWidgetの未インポートを直す",
+            &[],
+            &receiver as &dyn KnowledgeSource,
+            &[L2_PROBE_DOMAIN],
+            256,
+            3,
+            None,
+            None,
+            Some(noisy_log),
+            Some(&mut controller),
+            &cfg,
+        );
+        assert!(!out.gated, "repacked answer must stay ungated");
+        assert!(out.answer.contains("MyCustomWidget") || out.answer.contains("E0412"));
+
+        receiver.shutdown();
+        handle.shutdown();
+    }
+
+    /// Bugfix #2: a single-shot `--external-error` `REPACK` must recover even when the initial
+    /// `prefetch` already answered `InsufficientEvidence`, and the mechanically extracted
+    /// identifiers (`SQLSTATE 40001`) must ground the recovered pack against a query that only
+    /// states intent.
+    #[test]
+    fn test_l2_external_error_single_shot_repack_recovers_from_insufficient_evidence() {
+        let bytes = l2_shard_bytes(
+            L2_PROBE_DOMAIN,
+            1,
+            &[(
+                "SQLSTATE 40001 が発生した場合は指数バックオフでトランザクションを再試行する。",
+                "doc-sqlstate-40001",
+            )],
+        );
+        let source = InsufficientPrefetchSource::new(&bytes);
+
+        let model = dummy_frozen_minidora();
+        let engine = SwarmEngine::new(&model, None);
+        let cfg = SwarmConfig::default();
+        let mut controller = RepackController::new(RepackConfig::default());
+
+        let out = answer_babelea_with_receiver(
+            &engine,
+            "どう対処すればいいですか？",
+            &[],
+            &source,
+            &[L2_PROBE_DOMAIN],
+            256,
+            3,
+            None,
+            None,
+            Some("ERROR: could not serialize access due to concurrent update (SQLSTATE 40001)"),
+            Some(&mut controller),
+            &cfg,
+        );
+        assert!(
+            !out.gated,
+            "single-shot REPACK on a recoverable remote insufficiency must not abstain: {}",
+            out.answer
+        );
+        assert!(
+            out.answer.contains("指数バックオフ")
+                || out.answer.contains("SQLSTATE")
+                || out.answer.contains("40001"),
+            "recovered answer must ground on the error identifiers, got: {}",
+            out.answer
+        );
+
+        // A genuine network failure stays strictly fail-closed even with `--external-error`.
+        let offline = OfflineKnowledgeSource::new();
+        let mut ctrl2 = RepackController::new(RepackConfig::default());
+        let closed = answer_babelea_with_receiver(
+            &engine,
+            "どう対処すればいいですか？",
+            &[],
+            &offline,
+            &[L2_PROBE_DOMAIN],
+            256,
+            3,
+            None,
+            None,
+            Some("ERROR: (SQLSTATE 40001)"),
+            Some(&mut ctrl2),
+            &cfg,
+        );
+        assert!(
+            closed.gated,
+            "an unreachable L2 server must still abstain (U4 fail-closed)"
+        );
+    }
+
+    /// Bugfix #3: a fixed `--max-pixels` cutoff can land mid-UTF-8; the generated answer must be
+    /// decoded only up to the last complete sequence, never as trailing U+FFFD.
+    #[test]
+    fn test_l2_mid_utf8_cutoff_never_yields_replacement_char() {
+        let japanese = "本番環境は東京リージョンで稼働している。";
+        let raw = japanese.as_bytes();
+        for cut in 0..=raw.len() {
+            let decoded = decode_valid_utf8_prefix(&raw[..cut]);
+            assert!(
+                !decoded.contains('\u{FFFD}'),
+                "mid-UTF-8 prefix of {cut} bytes produced U+FFFD"
+            );
+        }
+        // A cut inside the first multi-byte sequence yields nothing rather than a replacement char.
+        assert_eq!(decode_valid_utf8_prefix(&raw[..1]), "");
+        assert_eq!(decode_valid_utf8_prefix(&raw[..2]), "");
+
+        let model = dummy_frozen_minidora();
+        let engine = SwarmEngine::new(&model, None);
+        let evidence = vec![(japanese.to_string(), true)];
+        for max_pixels in 1..=24usize {
+        let cfg = SwarmConfig {
+            max_pixels,
+            ..SwarmConfig::default()
+        };
+            let answer = engine.generate_grounded(japanese, &evidence, japanese, &cfg, 0.25);
+            assert!(
+                !answer.ends_with('\u{FFFD}'),
+                "max_pixels={max_pixels} ended in a replacement char: {answer:?}"
+            );
+            let with_l1 = engine.generate_grounded_with_l1(
+                japanese,
+                &evidence,
+                japanese,
+                &cfg,
+                0.25,
+                None,
+                L2_PROBE_DOMAIN,
+            );
+            assert!(
+                !with_l1.ends_with('\u{FFFD}'),
+                "max_pixels={max_pixels} L1 path ended in a replacement char: {with_l1:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_l2_e2e_fault_injection_u4_abstention_gate() {
+        let model = dummy_frozen_minidora();
+        let engine = SwarmEngine::new(&model, None);
+        let cfg = SwarmConfig::default();
+        let offline = OfflineKnowledgeSource::new();
+        let offline_out = answer_babelea_with_receiver(
+            &engine,
+            "火星の重力定数XYZ999は？",
+            &[],
+            &offline as &dyn KnowledgeSource,
+            &[L2_PROBE_DOMAIN],
+            128,
+            3,
+            None,
+            None,
+            None,
+            None,
+            &cfg,
+        );
+        assert!(offline_out.gated, "empty local plus offline source must abstain");
+
+        let bytes = l2_shard_bytes(
+            L2_PROBE_DOMAIN,
+            1,
+            &[("東京データセンターの遅延は2.4msである。", "doc-tokyo")],
+        );
+        let (handle, receiver) = l2_start_server(bytes.clone(), false);
+        let _snap = l2_wait_prefetch(&receiver, "東京データセンターの遅延", &[L2_PROBE_DOMAIN], 128);
+        let remote_out = answer_babelea_with_receiver(
+            &engine,
+            "火星の重力定数XYZ999は？",
+            &[],
+            &receiver as &dyn KnowledgeSource,
+            &[L2_PROBE_DOMAIN],
+            128,
+            3,
+            None,
+            None,
+            None,
+            None,
+            &cfg,
+        );
+        assert!(remote_out.gated, "unrelated query must be gated");
+
+        for reason in [
+            RemoteFallbackReason::Timeout,
+            RemoteFallbackReason::CircuitOpen,
+            RemoteFallbackReason::IoDisconnected,
+            RemoteFallbackReason::ChecksumMismatch,
+            RemoteFallbackReason::ProtocolError,
+            RemoteFallbackReason::InsufficientEvidence,
+            RemoteFallbackReason::ZeroHits,
+        ] {
+            assert!(
+                is_remote_fallback_insufficient(reason),
+                "{reason:?} must abstain (U4 fail-closed)"
+            );
+        }
+
+        let broken = l2_flip_one_bit(&bytes);
+        assert_ne!(broken, bytes);
+        assert!(
+            LoadedShard::load_from_bytes(&broken).is_err(),
+            "one flipped bit must be rejected"
+        );
+
+        receiver.shutdown();
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_l2_e2e_tiled_swarm_and_zero_downtime_hot_swap() {
+        let epoch1 = l2_shard_bytes(
+            L2_PROBE_DOMAIN,
+            1,
+            &[("旧リージョンは大阪である。", "doc-osaka")],
+        );
+        let (handle, receiver) = l2_start_server(epoch1.clone(), false);
+        let _snap1 = l2_wait_prefetch(&receiver, "リージョンはどこか", &[L2_PROBE_DOMAIN], 128);
+
+        let epoch2 = l2_shard_bytes(
+            L2_PROBE_DOMAIN,
+            2,
+            &[("新リージョンは東京である。", "doc-tokyo")],
+        );
+        let shard2 = Arc::new(LoadedShard::load_from_bytes(&epoch2).expect("load epoch 2 shard"));
+        let live_epoch = handle.registry().hot_swap_shard(shard2);
+        assert!(live_epoch >= 2, "hot swap must advance the shard epoch");
+
+        let broken = l2_flip_one_bit(&epoch2);
+        assert!(
+            LoadedShard::load_from_bytes(&broken).is_err(),
+            "corrupted epoch 2 bytes must be rejected while the live shard keeps serving"
+        );
+
+        let _snap2 = l2_wait_prefetch(&receiver, "新リージョンは東京", &[L2_PROBE_DOMAIN], 256);
+        assert!(
+            receiver.last_shard_epoch() >= 2,
+            "receiver must observe the swapped epoch"
+        );
+
+        let model = dummy_frozen_minidora();
+        let engine = SwarmEngine::new(&model, None);
+        let cfg = SwarmConfig {
+            topology: SwarmTopology::with_agents_and_fanout(512, DEFAULT_TREE_FANOUT)
+                .expect("topology"),
+            ..SwarmConfig::default()
+        };
+        let out = answer_babelea_with_receiver(
+            &engine,
+            "新リージョンはどこか",
+            &[],
+            &receiver as &dyn KnowledgeSource,
+            &[L2_PROBE_DOMAIN],
+            256,
+            3,
+            None,
+            None,
+            None,
+            None,
+            &cfg,
+        );
+        assert!(!out.gated, "tiled swarm answer after hot swap must not be gated");
+        assert!(out.answer.contains("東京"));
+
+        receiver.shutdown();
+        handle.shutdown();
     }
 }

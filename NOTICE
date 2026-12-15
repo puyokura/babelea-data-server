@@ -1,0 +1,30 @@
+babelea-data-server
+===================
+
+This project is a fork of Babelea/Babelea-Minidora.
+
+1. Babelea/Babelea-Minidora
+   Source: https://github.com/Babelea/Babelea-Minidora
+   License: MIT License
+   Copyright (c) 2026 deshihito
+
+2. Babelea/Babelea and deshihito/neveremem
+   Sources:
+     https://github.com/Babelea/Babelea
+     https://github.com/deshihito/neveremem
+   License: MIT License
+   Portions of the deterministic repack specification (SPEC section 8) and
+   100-token structural memory design follow these upstream projects.
+
+3. summerAIO/minidora and summerAIO/Minidora-Audio (runtime model weights,
+   downloaded separately and not redistributed in this repository)
+   Sources:
+     https://huggingface.co/summerAIO/minidora (MIT License)
+     https://huggingface.co/summerAIO/Minidora-Audio (MIT License + CC BY 3.0)
+   When synthesizing audio with summerAIO/Minidora-Audio, the speech tensors
+   adapt HTS Voice "Mei" by MMDAgent Project Team, Copyright (c) 2009-2013
+   Nagoya Institute of Technology, Department of Computer Science
+   (http://www.mmdagent.jp/), licensed under CC BY 3.0
+   (https://creativecommons.org/licenses/by/3.0/). Output WAV files written by
+   `babelea-minidora speak` embed this attribution in the RIFF LIST/INFO/ICMT
+   metadata chunk.

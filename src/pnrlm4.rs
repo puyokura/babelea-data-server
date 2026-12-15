@@ -942,6 +942,61 @@ impl Pnrlm4Model {
         [r, g, b]
     }
 
+    /// Intra-pixel cascade (`r -> g -> b`) driven by the upstream `b2ff79a` `_sp` closure:
+    /// [`sample_byte_nucleus`] with the passage's own `top_p` / `rep_penalty`.
+    ///
+    /// `recent_bytes` holds the already emitted bytes of the current generation; each byte of the
+    /// pixel is appended to it before the next sub-byte is sampled, exactly like the reference
+    /// implementation's `out[-24:]` window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_rgb_nucleus(
+        &self,
+        h_normed: &[f32; E],
+        rng: &mut XorShift64,
+        temp: f32,
+        topk: usize,
+        top_p: f32,
+        rep_penalty: f32,
+        forced_prefix: &[u8],
+        recent_bytes: &[u8],
+    ) -> [u8; 3] {
+        let mut logits = [0.0f32; V];
+        let mut recent: Vec<u8> = Vec::with_capacity(recent_bytes.len() + 3);
+        recent.extend_from_slice(recent_bytes);
+
+        let r = if !forced_prefix.is_empty() {
+            forced_prefix[0]
+        } else {
+            matvec_bias(&self.wr, V, E, h_normed, &self.br, &mut logits);
+            sample_byte_nucleus(&logits, &recent, temp, topk, top_p, rep_penalty, rng)
+        };
+        recent.push(r);
+
+        let mut rh = [0.0f32; E];
+        let r_off = (r as usize) * E;
+        for d in 0..E {
+            rh[d] = h_normed[d] + self.cr[r_off + d];
+        }
+
+        let g = if forced_prefix.len() >= 2 {
+            forced_prefix[1]
+        } else {
+            matvec_bias(&self.wg, V, E, &rh, &self.bg, &mut logits);
+            sample_byte_nucleus(&logits, &recent, temp, topk, top_p, rep_penalty, rng)
+        };
+        recent.push(g);
+
+        let mut rgh = [0.0f32; E];
+        let g_off = (g as usize) * E;
+        for d in 0..E {
+            rgh[d] = rh[d] + self.cg[g_off + d];
+        }
+        matvec_bias(&self.wb, V, E, &rgh, &self.bb, &mut logits);
+        let b = sample_byte_nucleus(&logits, &recent, temp, topk, top_p, rep_penalty, rng);
+
+        [r, g, b]
+    }
+
     /// Grounded Byte-RGB cascade decoder with optional MAX-pooled `ByteEngramCursor` pointer boosts.
     pub fn decode_rgb_engram(
         &self,
@@ -1193,9 +1248,7 @@ pub fn align_utf8_rgb3(raw: &[u8]) -> Vec<u8> {
     let pad = (3 - (raw.len() % 3)) % 3;
     let mut out = Vec::with_capacity(raw.len() + pad);
     out.extend_from_slice(raw);
-    for _ in 0..pad {
-        out.push(b' ');
-    }
+    out.resize(raw.len() + pad, b' ');
     out
 }
 
@@ -1829,6 +1882,135 @@ pub fn sample_topk(logits: &[f32; V], rng: &mut XorShift64, temp: f32, topk: usi
     top[k - 1].0 as u8
 }
 
+/// ASCII generation stop marker of upstream `summerAIO/minidora` (`b2ff79a`): generation is cut
+/// at the first occurrence of `<|end|>` regardless of the remaining pixel budget.
+pub const END_STOP_MARKER: &[u8] = b"<|end|>";
+
+#[inline]
+fn argmax_logits(logits: &[f32; V]) -> u8 {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i as u8
+}
+
+/// Faithful port of upstream `generate_text`'s `_sp` closure (`summerAIO/minidora` `b2ff79a`
+/// `modeling_pnrlm4.py` lines 258-296), returning one sampled byte in `0..=255`.
+///
+/// The pipeline is, in order:
+/// 1. **repetition penalty** over the unique bytes of the last `24` bytes of `recent_bytes`
+///    (positive logits divided by `rep_penalty`, non-positive logits multiplied by it);
+/// 2. **temperature** division by `temp.max(1e-4)` (greedy argmax when `temp <= 0.0`);
+/// 3. **top-k** truncation to `min(topk, 256)` candidates followed by a softmax;
+/// 4. **top-p nucleus** filtering when `0.0 < top_p < 1.0` (always keeps the single most likely
+///    byte, then renormalizes the surviving mass);
+/// 5. categorical sampling driven by `rng`.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_byte_nucleus(
+    logits: &[f32; V],
+    recent_bytes: &[u8],
+    temp: f32,
+    topk: usize,
+    top_p: f32,
+    rep_penalty: f32,
+    rng: &mut XorShift64,
+) -> u8 {
+    let mut s = *logits;
+
+    if rep_penalty != 1.0 && !recent_bytes.is_empty() {
+        let start = recent_bytes.len() - recent_bytes.len().min(24);
+        let mut seen = [false; V];
+        for &b in &recent_bytes[start..] {
+            seen[b as usize] = true;
+        }
+        for (i, &hit) in seen.iter().enumerate() {
+            if !hit {
+                continue;
+            }
+            if s[i] > 0.0 {
+                s[i] /= rep_penalty;
+            } else {
+                s[i] *= rep_penalty;
+            }
+        }
+    }
+
+    if temp <= 0.0 {
+        return argmax_logits(&s);
+    }
+    let inv_temp = 1.0 / temp.max(1e-4);
+    for v in s.iter_mut() {
+        *v *= inv_temp;
+    }
+
+    let k = topk.clamp(1, V);
+    if k == 1 {
+        return argmax_logits(&s);
+    }
+
+    let mut order: [usize; V] = [0; V];
+    for (i, slot) in order.iter_mut().enumerate() {
+        *slot = i;
+    }
+    order.sort_unstable_by(|&a, &b| s[b].total_cmp(&s[a]));
+    let top = &order[..k];
+
+    let max_v = s[top[0]];
+    let mut probs = [0.0f32; V];
+    let mut sum = 0.0f32;
+    for (j, &tok) in top.iter().enumerate() {
+        let p = (s[tok] - max_v).exp();
+        probs[j] = p;
+        sum += p;
+    }
+    if !sum.is_finite() || sum <= 0.0 {
+        return top[0] as u8;
+    }
+    for p in probs[..k].iter_mut() {
+        *p /= sum;
+    }
+
+    let mut kept = k;
+    if top_p > 0.0 && top_p < 1.0 {
+        // Upstream zeroes every candidate whose *preceding* cumulative mass already exceeded
+        // `top_p`, which always retains the top-1 candidate.
+        let mut cum = 0.0f32;
+        kept = k;
+        for j in 0..k {
+            cum += probs[j];
+            if cum > top_p {
+                kept = j + 1;
+                break;
+            }
+        }
+        let mut surv = 0.0f32;
+        for p in probs[..kept].iter() {
+            surv += *p;
+        }
+        if !surv.is_finite() || surv <= 0.0 {
+            return top[0] as u8;
+        }
+        for j in 0..k {
+            probs[j] = if j < kept { probs[j] / surv } else { 0.0 };
+        }
+    }
+
+    let target = rng.next_f32();
+    let mut cum = 0.0f32;
+    for (j, &tok) in top[..kept].iter().enumerate() {
+        cum += probs[j];
+        if target <= cum {
+            return tok as u8;
+        }
+    }
+    top[kept - 1] as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2119,5 +2301,116 @@ mod tests {
             snap.map(f32::to_bits),
             "probe_gla_associative_energy must not mutate persistent AgentState"
         );
+    }
+
+    #[test]
+    fn test_end_stop_marker_is_upstream_ascii_marker() {
+        assert_eq!(std::str::from_utf8(END_STOP_MARKER).unwrap(), "<|end|>");
+        assert_eq!(END_STOP_MARKER.len(), 7);
+    }
+
+    #[test]
+    fn test_sample_byte_nucleus_repetition_penalty() {
+        let mut logits = [-20.0f32; V];
+        logits[65] = 5.0;
+        logits[66] = 4.0;
+        logits[67] = 3.0;
+        let recent = [65u8; 24];
+
+        let mut rng = XorShift64::new(0xDEAD_BEEF);
+        // Without a penalty the repeated byte stays the greedy choice.
+        assert_eq!(
+            sample_byte_nucleus(&logits, &recent, 1.0, 1, 1.0, 1.0, &mut rng),
+            65
+        );
+        // 3x penalty: 5.0 -> 1.667 now trails byte 66 (4.0), so greedy switches away.
+        assert_eq!(
+            sample_byte_nucleus(&logits, &recent, 1.0, 1, 1.0, 3.0, &mut rng),
+            66
+        );
+        // An empty history applies no penalty at all.
+        assert_eq!(
+            sample_byte_nucleus(&logits, &[], 1.0, 1, 1.0, 3.0, &mut rng),
+            65
+        );
+        // Only the trailing 24 bytes matter: a stale 65 falls outside the window.
+        let stale: Vec<u8> = std::iter::once(65u8)
+            .chain(std::iter::repeat_n(0u8, 30))
+            .collect();
+        assert_eq!(
+            sample_byte_nucleus(&logits, &stale, 1.0, 1, 1.0, 3.0, &mut rng),
+            65
+        );
+
+        // Statistically, penalising the dominant byte moves mass to its rivals.
+        let mut plain_hits = 0usize;
+        let mut penal_hits = 0usize;
+        for _ in 0..2000 {
+            if sample_byte_nucleus(&logits, &recent, 1.0, 256, 1.0, 1.0, &mut rng) == 65 {
+                plain_hits += 1;
+            }
+            if sample_byte_nucleus(&logits, &recent, 1.0, 256, 1.0, 3.0, &mut rng) == 65 {
+                penal_hits += 1;
+            }
+        }
+        assert!(plain_hits > 1000, "plain_hits={plain_hits}");
+        assert!(
+            penal_hits * 4 < plain_hits,
+            "penalty must suppress repeated bytes: plain={plain_hits} penalised={penal_hits}"
+        );
+    }
+
+    #[test]
+    fn test_sample_byte_nucleus_top_p_support() {
+        let mut logits = [-1.0e4f32; V];
+        logits[0] = 2.0;
+        logits[1] = 1.0;
+        logits[2] = 0.0;
+        logits[3] = -1.0;
+        let mut rng = XorShift64::new(0x5EED_1234);
+
+        // Greedy paths: temp <= 0.0 and a topk of 1 both collapse onto the argmax.
+        assert_eq!(
+            sample_byte_nucleus(&logits, &[], 0.0, 256, 1.0, 1.0, &mut rng),
+            0
+        );
+        assert_eq!(
+            sample_byte_nucleus(&logits, &[], -2.0, 256, 0.5, 1.0, &mut rng),
+            0
+        );
+        assert_eq!(
+            sample_byte_nucleus(&logits, &[], 1.0, 1, 1.0, 1.0, &mut rng),
+            0
+        );
+
+        // Softmax mass of the top-4 candidates is 0.644 / 0.237 / 0.087 / 0.032, so a nucleus
+        // threshold below 0.644 must retain only the argmax.
+        for _ in 0..256 {
+            assert_eq!(
+                sample_byte_nucleus(&logits, &[], 1.0, 256, 0.001, 1.0, &mut rng),
+                0
+            );
+            assert_eq!(
+                sample_byte_nucleus(&logits, &[], 1.0, 256, 0.5, 1.0, &mut rng),
+                0
+            );
+        }
+
+        // top_p = 0.7 keeps exactly {0, 1}.
+        let mut seen = [0usize; V];
+        for _ in 0..4000 {
+            seen[sample_byte_nucleus(&logits, &[], 1.0, 256, 0.7, 1.0, &mut rng) as usize] += 1;
+        }
+        assert_eq!(seen[2], 0, "top_p=0.7 must exclude byte 2");
+        assert_eq!(seen[3], 0, "top_p=0.7 must exclude byte 3");
+        assert!(seen[0] > 0 && seen[1] > 0);
+
+        // top_p = 1.0 disables nucleus filtering entirely: the whole top-k is reachable.
+        let mut wide = [0usize; V];
+        for _ in 0..4000 {
+            wide[sample_byte_nucleus(&logits, &[], 1.0, 256, 1.0, 1.0, &mut rng) as usize] += 1;
+        }
+        assert!(wide[2] > 0 && wide[3] > 0, "wide={:?}", &wide[..4]);
+        assert!(wide[4..].iter().all(|&c| c == 0));
     }
 }

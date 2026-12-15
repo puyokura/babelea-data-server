@@ -377,3 +377,125 @@ fn dot_256(a: &[f32; E], b: &[f32; E]) -> f32 {
     }
     s
 }
+
+/// Extracts coarse L1 (`crate::l1_cache`) trigger ids for the pixel `rgb` that was just emitted
+/// plus every content unit newly formed on the valid UTF-8 tail of `gen_bytes` (last `<= 48`
+/// bytes). `out` is cleared first, `out[0]` is always `from_rgb(rgb)`, and at most 8 ids are
+/// produced, so callers can reuse a single `Vec` across decode steps with zero allocation.
+pub fn extract_emitted_trigger_ids(
+    rgb: [u8; 3],
+    gen_bytes: &[u8],
+    out: &mut Vec<crate::net_proto::VocabTriggerId>,
+) {
+    out.clear();
+    out.push(crate::net_proto::VocabTriggerId::from_rgb(rgb));
+
+    let start = gen_bytes.len().saturating_sub(48);
+    let tail = crate::pnrlm4::decode_valid_utf8_prefix(&gen_bytes[start..]);
+    if tail.trim().is_empty() {
+        return;
+    }
+
+    for unit in crate::exoskeleton::extract_content_units(&tail) {
+        if out.len() >= 8 {
+            break;
+        }
+        let trimmed = unit.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let id = crate::net_proto::VocabTriggerId::from_content_unit(trimmed);
+        if out.iter().any(|t| t.0 == id.0) {
+            continue;
+        }
+        out.push(id);
+    }
+    out.truncate(8);
+}
+
+impl ByteEngramCursor {
+    /// Injects one freshly recalled L1 fact into the live cursor without rebuilding the engram.
+    ///
+    /// The initial weight is proportional to `(score_q16 as f32 / 65535.0).max(0.25)` and the
+    /// remaining copy-eligible mass is rescaled so `sum(copy_eligible) == 1.0`; a fact recalled
+    /// mid-sentence therefore competes immediately at the next `'。'` boundary
+    /// (`JP_PERIOD_RGB`) or when `active_cursor.is_none()`. Empty pixel vectors and duplicate
+    /// texts are rejected. When the cursor already holds 16 slots, a fully exhausted slot
+    /// (`credits.iter().all(|&c| c <= 0.01)`) is reclaimed in place, keeping slot indices stable.
+    pub fn inject_hot_slot(
+        &mut self,
+        text: String,
+        aligned_pixels: Vec<[u8; 3]>,
+        score_q16: u16,
+        copy_eligible: bool,
+    ) -> bool {
+        if aligned_pixels.is_empty() {
+            return false;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.slots.iter().any(|s| s.text.trim() == trimmed) {
+            return false;
+        }
+
+        let base = (f32::from(score_q16) / 65535.0).max(0.25);
+
+        // Bounded cursor: reclaim an exhausted slot instead of growing without bound.
+        let mut target: Option<usize> = None;
+        if self.slots.len() >= 16 {
+            target = self
+                .slots
+                .iter()
+                .position(|s| s.credits.iter().all(|&c| c <= 0.01));
+            match target {
+                Some(idx) => {
+                    if let Some((cs, _)) = self.active_cursor {
+                        if cs == idx {
+                            self.active_cursor = None;
+                        }
+                    }
+                    self.slots[idx].weight = 0.0;
+                }
+                None => return false,
+            }
+        }
+
+        let mut eligible_mass = 0.0f32;
+        for s in &self.slots {
+            if s.copy_eligible {
+                eligible_mass += s.weight.max(0.0);
+            }
+        }
+
+        let w_new = if copy_eligible {
+            base / (eligible_mass * 0.8 + base).max(1e-6)
+        } else {
+            0.05
+        };
+
+        if copy_eligible && eligible_mass > 0.0 {
+            let scale = ((1.0 - w_new) / eligible_mass).max(0.0);
+            for s in self.slots.iter_mut() {
+                if s.copy_eligible {
+                    s.weight *= scale;
+                }
+            }
+        }
+
+        let credits = vec![if copy_eligible { 1.0 } else { 0.0 }; aligned_pixels.len()];
+        let slot = EvidenceSlot {
+            text: trimmed.to_string(),
+            pixels: aligned_pixels,
+            credits,
+            weight: w_new,
+            copy_eligible,
+        };
+        match target {
+            Some(idx) => self.slots[idx] = slot,
+            None => self.slots.push(slot),
+        }
+        true
+    }
+}

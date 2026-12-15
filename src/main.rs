@@ -2,20 +2,31 @@
 //! Write-Time Deterministic `ingest` Memory/Codebase Distiller, Persistent `.bswarm` Stigmergy,
 //! & Arbitrary-$N$ Swarm Engine (`N = 1 .. ∞`) for 100% frozen `summerAIO/minidora`.
 
+use babelea_minidora::audio::{MinidoraSpeechEngine, WspJaConfig};
 use babelea_minidora::babelea::{
     answer_babelea_pack_with_boost, answer_babelea_pack_with_profile, json_escape,
     load_queries_sidecar, parse_babelea_jsonl_line,
 };
 use babelea_minidora::code_ast::ingest_codebase_to_repo;
+use babelea_minidora::dataset_server::{
+    build_shard_from_corpus, DatasetServer, LoadedShard, ServerConfig, ShardRegistryHandle,
+};
 use babelea_minidora::engram::{build_aligned_assistant_prompt_for_model, DEFAULT_COPY_BOOST};
 use babelea_minidora::exoskeleton::{
     load_qa_bench_jsonl, tune_exoskeleton_profile, MinidoraExoskeleton, MinidoraTuningProfile,
+    SlotRole,
+};
+use babelea_minidora::l1_cache::{
+    merge_four_layers_within_budget, CachedChunkMeta, L1CacheSnapshot,
 };
 use babelea_minidora::neveremem::{
-    apply_deterministic_decay, build_repository_index, ingest_raw_text_to_repo,
-    inject_within_budget, load_memory_repo, IngestOptions, DEFAULT_NEVEREMEM_BUDGET,
+    apply_deterministic_decay, build_repository_index, estimate_o200k_tokens,
+    ingest_raw_text_to_repo, inject_within_budget, load_memory_repo, IngestOptions, MemoryEntry,
+    DEFAULT_NEVEREMEM_BUDGET,
 };
 use babelea_minidora::pnrlm4::{Pnrlm4Block, Pnrlm4Model, WeightBuf, E, HD, MF, NH, NL, RK, V};
+use babelea_minidora::receiver::{KnowledgeSource, ReceiverConfig, RepresentativeReceiver};
+use babelea_minidora::repack::{RepackConfig, RepackController};
 use babelea_minidora::safetensors::SafeTensors;
 use babelea_minidora::stigmergy::PersistentSwarmPod;
 use babelea_minidora::swarm::{
@@ -27,7 +38,8 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecoderBackend {
@@ -45,16 +57,19 @@ fn print_usage() {
   babelea-minidora vocab-ask  --vocab <vocab.bvocab> --memory <repo_dir> --weights <model.safetensors> --query <text> [--decoder hybrid|engram]
   babelea-minidora swarm-init --memory <repo_dir> --weights <model.safetensors> --out <pod.bswarm> [--agents N]
   babelea-minidora swarm-ask  --swarm <pod.bswarm> --weights <model.safetensors> --query <text> [--waves 5] [--vocab <vocab.bvocab>] [--memory <repo_dir> --remember <text>]
-  babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder hybrid|exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>] [--today YYYY-MM-DD] [--show-injected]
+  babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder hybrid|exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>] [--today YYYY-MM-DD] [--show-injected] [--remote <addr>] [--domains 1,2] [--l1-cache-mb 8] [--max-classification 1] [--no-compress] [--external-error <text>] [--dummy-weights]
   babelea-minidora inject   --memory <repo_dir> --query <text> [--budget 100] [--today YYYY-MM-DD]
   babelea-minidora index    --memory <repo_dir>
   babelea-minidora decay    --memory <repo_dir> --today <YYYY-MM-DD>
-  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder hybrid|exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>]
-  babelea-minidora pipe     --weights <model.safetensors> [--queries <queries.jsonl>] [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder hybrid|exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>]
+  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder hybrid|exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>] [--remote <addr>] [--dummy-weights]
+  babelea-minidora pipe     --weights <model.safetensors> [--queries <queries.jsonl>] [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder hybrid|exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>] [--remote <addr>] [--dummy-weights]
   babelea-minidora tune     --weights <model.safetensors> --qa <bench.jsonl> [--out tuning.json] [--mixer <rl.safetensors>] [--agents N] [--rounds R] [--budget 100]
   babelea-minidora bench    [--agents 16,64,256] [--steps 32] [--weights <model.safetensors>] [--fanout F] [--rounds R] [--seed S]
-  babelea-minidora generate --weights <model.safetensors> --prompt <text> [--agents N] [--fanout F] [--mode SPEC] [--max-pixels N] [--temp F] [--noise F] [--mixer <rl.safetensors>]
+  babelea-minidora generate --weights <model.safetensors> --prompt <text> [--agents N] [--fanout F] [--mode SPEC] [--max-pixels N] [--temp F] [--top-p F] [--rep-penalty F] [--noise F] [--mixer <rl.safetensors>] [--dummy-weights]
   babelea-minidora inspect  --weights <model.safetensors>
+  babelea-minidora build-shard --corpus <path> --out <shard.bin> [--domain-id 1] [--epoch 1]
+  babelea-minidora serve    (--manifest <manifest.json> | --shard <shard.bin> ...) [--bind 127.0.0.1:9470] [--workers 4] [--reload-poll-ms 1000] [--no-compress]
+  babelea-minidora speak    --weights <Minidora-Audio/model.safetensors> --text <kana_text> --out <out.wav> [--audio-config <config.json>] [--speed 1.0] [--pitch 0.0] [--seed 0]
 
 Decoder & Swarm Options:
   --decoder <MODE>          Grounded decoder: hybrid (default: Exoskeleton + Engram fusion), exoskeleton, engram, or raw
@@ -62,7 +77,38 @@ Decoder & Swarm Options:
   --fanout <F>              Max tree reduction fanout when using --agents (default 8; 0 = flat single-tier)
   --mode, -m <SPEC>         Topology shorthand: <N>, flat:<N>, auto:<N>:<F>, <A>x<B>x<C>, single, 3/8, 3/8/8
   --queries <FILE>          Sidecar queries.jsonl / line file paired by ID or index during `pipe`
-  --profile <FILE>          Load/override deterministic MinidoraTuningProfile JSON"
+  --profile <FILE>          Load/override deterministic MinidoraTuningProfile JSON
+  --top-p <F>               Nucleus mass in (0, 1] for `generate` (default 1.0 = disabled)
+  --rep-penalty <F>         Repetition penalty over the last 24 bytes for `generate` (default 1.0 = disabled)
+  --max-threads <N>         Worker-thread cap for swarm fan-out (0 = one per available core, the default)
+  --dummy-weights           Use the built-in dummy PNRLM4 model (ask/answer/pipe/generate only)
+
+L2 Knowledge Server / L1 Representative Receiver Options:
+  --corpus <PATH>           Source .jsonl/.txt/.md file or directory for `build-shard`
+  --domain-id <u16>         Shard domain id for `build-shard` (default 1)
+  --epoch <u32>             Shard epoch for `build-shard` (default 1)
+  --bind <ADDR>             `serve` listen address (default 127.0.0.1:9470)
+  --manifest <PATH>         Shard manifest for `serve` (enables live reload)
+  --shard <PATH>            Direct shard file for `serve` (repeatable, no manifest needed)
+  --workers <N>             `serve` worker threads (default 4)
+  --reload-poll-ms <MS>     `serve` manifest reload poll interval (default 1000)
+  --no-compress             Disable LZSS response compression (`serve` and `--remote`)
+  --remote <ADDR>           Enable the L1 RepresentativeReceiver on `ask` / `answer` / `pipe`
+  --domains <ID,ID,...>     Comma-separated domain ids for `--remote` (default 1)
+  --l1-cache-mb <N>         L1 hot cache arena limit in MiB for `--remote` (default 8)
+  --max-classification <u8> Highest classification served to `--remote` (default 1)
+  --external-error <TEXT>   Optional compiler/runtime error text for deterministic REPACK (ask/answer)
+
+Japanese Speech (Minidora-Audio) Options:
+  --text <KANA>             Katakana reading to synthesize for `speak`
+  --audio-config <PATH>     Explicit `config.json`; defaults to the sibling of `--weights`
+  --speed <F>               Duration scale factor (default 1.0)
+  --pitch <F>               Log-F0 shift in semitones (default 0.0)
+
+Remote notes:
+  --memory is optional once --remote is given (no local repo means an empty local layer).
+  --decoder engram uses on-the-fly L1 recall through generate_grounded_with_l1; every other
+  decoder routes through the exoskeleton grounded receiver path."
     );
 }
 
@@ -110,6 +156,24 @@ fn main() {
     let mut explicit_agents_raw: Option<String> = None;
     let mut explicit_fanout: Option<usize> = None;
     let mut cfg = SwarmConfig::default();
+    let mut corpus_path: Option<PathBuf> = None;
+    let mut shard_paths: Vec<PathBuf> = Vec::new();
+    let mut domain_id: u16 = 1;
+    let mut shard_epoch: u32 = 1;
+    let mut bind_addr = "127.0.0.1:9470".to_string();
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut server_workers: usize = 4;
+    let mut reload_poll_ms: u64 = 1000;
+    let mut no_compress = false;
+    let mut remote: Option<String> = None;
+    let mut domains: Vec<u16> = vec![1];
+    let mut l1_cache_mb: usize = 8;
+    let mut max_classification: u8 = 1;
+    let mut external_error: Option<String> = None;
+    let mut dummy_weights = false;
+    let mut audio_config_path: Option<PathBuf> = None;
+    let mut speak_speed: f32 = 1.0;
+    let mut speak_pitch: f32 = 0.0;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -305,6 +369,151 @@ fn main() {
             }
             "--seed" if i + 1 < args.len() => {
                 cfg.seed = args[i + 1].parse().unwrap_or(42);
+                i += 2;
+            }
+            "--top-p" if i + 1 < args.len() => {
+                let v: f32 = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --top-p expects a float in (0, 1]");
+                    std::process::exit(1);
+                });
+                let in_range = v > 0.0 && v <= 1.0;
+                if !in_range {
+                    eprintln!("error: --top-p must be in (0, 1]");
+                    std::process::exit(1);
+                }
+                cfg.top_p = v;
+                i += 2;
+            }
+            "--rep-penalty" if i + 1 < args.len() => {
+                let v: f32 = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --rep-penalty expects a positive float");
+                    std::process::exit(1);
+                });
+                let positive = v > 0.0;
+                if !positive {
+                    eprintln!("error: --rep-penalty must be > 0");
+                    std::process::exit(1);
+                }
+                cfg.rep_penalty = v;
+                i += 2;
+            }
+            "--max-threads" if i + 1 < args.len() => {
+                cfg.max_threads = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --max-threads expects a non-negative integer");
+                    std::process::exit(1);
+                });
+                i += 2;
+            }
+            "--corpus" if i + 1 < args.len() => {
+                corpus_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--domain-id" if i + 1 < args.len() => {
+                domain_id = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --domain-id expects a u16 in 0..=65535");
+                    std::process::exit(1);
+                });
+                i += 2;
+            }
+            "--epoch" if i + 1 < args.len() => {
+                shard_epoch = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --epoch expects a u32 in 0..=4294967295");
+                    std::process::exit(1);
+                });
+                i += 2;
+            }
+            "--bind" if i + 1 < args.len() => {
+                bind_addr = args[i + 1].clone();
+                i += 2;
+            }
+            "--manifest" if i + 1 < args.len() => {
+                manifest_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--shard" if i + 1 < args.len() => {
+                shard_paths.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--workers" if i + 1 < args.len() => {
+                server_workers = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --workers expects an integer >= 1");
+                    std::process::exit(1);
+                });
+                if server_workers == 0 {
+                    eprintln!("error: --workers must be >= 1");
+                    std::process::exit(1);
+                }
+                i += 2;
+            }
+            "--reload-poll-ms" if i + 1 < args.len() => {
+                reload_poll_ms = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --reload-poll-ms expects a non-negative integer");
+                    std::process::exit(1);
+                });
+                i += 2;
+            }
+            "--no-compress" => {
+                no_compress = true;
+                i += 1;
+            }
+            "--remote" if i + 1 < args.len() => {
+                remote = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--domains" if i + 1 < args.len() => {
+                domains = parse_domain_list(&args[i + 1]).unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                });
+                i += 2;
+            }
+            "--l1-cache-mb" if i + 1 < args.len() => {
+                l1_cache_mb = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --l1-cache-mb expects an integer >= 1");
+                    std::process::exit(1);
+                });
+                if l1_cache_mb == 0 {
+                    eprintln!("error: --l1-cache-mb must be >= 1");
+                    std::process::exit(1);
+                }
+                i += 2;
+            }
+            "--max-classification" if i + 1 < args.len() => {
+                max_classification = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --max-classification expects a u8 in 0..=255");
+                    std::process::exit(1);
+                });
+                i += 2;
+            }
+            "--external-error" if i + 1 < args.len() => {
+                external_error = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--dummy-weights" => {
+                dummy_weights = true;
+                i += 1;
+            }
+            "--audio-config" if i + 1 < args.len() => {
+                audio_config_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--speed" if i + 1 < args.len() => {
+                speak_speed = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --speed expects a positive float");
+                    std::process::exit(1);
+                });
+                let positive = speak_speed > 0.0;
+                if !positive {
+                    eprintln!("error: --speed must be > 0");
+                    std::process::exit(1);
+                }
+                i += 2;
+            }
+            "--pitch" if i + 1 < args.len() => {
+                speak_pitch = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --pitch expects a float in semitones");
+                    std::process::exit(1);
+                });
                 i += 2;
             }
             other => {
@@ -530,37 +739,203 @@ fn main() {
             }
             return;
         }
+        "build-shard" => {
+            let corpus = corpus_path.unwrap_or_else(|| {
+                eprintln!("error: --corpus <path> is required for build-shard");
+                std::process::exit(1);
+            });
+            let out = out_path.unwrap_or_else(|| {
+                eprintln!("error: --out <shard.bin> is required for build-shard");
+                std::process::exit(1);
+            });
+            let stats =
+                build_shard_from_corpus(&corpus, domain_id, shard_epoch, &out).unwrap_or_else(|e| {
+                    eprintln!("build-shard error: {e}");
+                    std::process::exit(1);
+                });
+            println!(
+                "built shard {} (domain={} epoch={} chunks={} terms={} triggers={} bytes={} fnv1a64={:016x})",
+                out.display(),
+                stats.domain_id,
+                stats.shard_epoch,
+                stats.chunk_count,
+                stats.term_count,
+                stats.trigger_count,
+                stats.byte_len,
+                stats.content_fnv1a64
+            );
+            return;
+        }
+        "serve" => {
+            if manifest_path.is_none() && shard_paths.is_empty() {
+                eprintln!(
+                    "error: serve requires --manifest <manifest.json> and/or at least one --shard <shard.bin>"
+                );
+                std::process::exit(1);
+            }
+            let registry = ShardRegistryHandle::new_empty();
+            for path in &shard_paths {
+                let shard = LoadedShard::load_from_file(path).unwrap_or_else(|e| {
+                    eprintln!("failed to load shard {}: {e}", path.display());
+                    std::process::exit(1);
+                });
+                let epoch = registry.hot_swap_shard(Arc::new(shard));
+                eprintln!("[shard loaded {} epoch={epoch}]", path.display());
+            }
+            if let Some(ref path) = manifest_path {
+                registry.reload_from_manifest(path).unwrap_or_else(|e| {
+                    eprintln!("failed to load manifest {}: {e}", path.display());
+                    std::process::exit(1);
+                });
+            }
+            let mut server_cfg = ServerConfig {
+                bind_addr: bind_addr.clone(),
+                worker_threads: server_workers.max(1),
+                compress_responses: !no_compress,
+                ..ServerConfig::default()
+            };
+            if manifest_path.is_some() {
+                server_cfg.manifest_path = manifest_path.clone();
+                server_cfg.reload_poll_ms = reload_poll_ms;
+            }
+            let handle = DatasetServer::start(server_cfg, registry.clone()).unwrap_or_else(|e| {
+                eprintln!("server start error: {e}");
+                std::process::exit(1);
+            });
+            let live = handle.registry();
+            eprintln!(
+                "[babelea-server listening={} epoch={} shards={} workers={}]",
+                handle.local_addr(),
+                live.current_epoch(),
+                live.current().shards().len(),
+                server_workers.max(1)
+            );
+            let _ = io::stderr().flush();
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+        "speak" => {
+            let weights = weights_path.as_deref().unwrap_or_else(|| {
+                eprintln!(
+                    "error: --weights <Minidora-Audio/model.safetensors> is required for speak"
+                );
+                std::process::exit(1);
+            });
+            let kana = ingest_text.trim();
+            if kana.is_empty() {
+                eprintln!("error: --text <kana_text> is required for speak");
+                std::process::exit(1);
+            }
+            let out = out_path.unwrap_or_else(|| {
+                eprintln!("error: --out <out.wav> is required for speak");
+                std::process::exit(1);
+            });
+            let cfg_path = WspJaConfig::resolve_config_path(weights, audio_config_path.as_deref())
+                .unwrap_or_else(|e| {
+                    eprintln!("audio config error: {e}");
+                    std::process::exit(1);
+                });
+            let t0 = Instant::now();
+            let st = SafeTensors::load(weights).unwrap_or_else(|e| {
+                eprintln!("failed to load safetensors: {e}");
+                std::process::exit(1);
+            });
+            let model = Pnrlm4Model::from_safetensors(&st).unwrap_or_else(|e| {
+                eprintln!("invalid PNRLM4 weights: {e}");
+                std::process::exit(1);
+            });
+            let audio_cfg = WspJaConfig::load_from_json(&cfg_path).unwrap_or_else(|e| {
+                eprintln!("invalid WSP-JA config {}: {e}", cfg_path.display());
+                std::process::exit(1);
+            });
+            let engine = MinidoraSpeechEngine::from_safetensors(&model, &st, audio_cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("invalid Minidora-Audio weights: {e}");
+                    std::process::exit(1);
+                });
+            let (samples, sample_rate) =
+                engine
+                    .speak_to_wav(kana, &out, speak_speed, speak_pitch, cfg.seed)
+                    .unwrap_or_else(|e| {
+                        eprintln!("speak error: {e}");
+                        std::process::exit(1);
+                    });
+            let duration_ms = if sample_rate == 0 {
+                0.0
+            } else {
+                (samples as f64) * 1000.0 / (sample_rate as f64)
+            };
+            println!(
+                "samples: {samples}\nduration_ms: {duration_ms:.1}\nsample_rate: {sample_rate}\nout_path: {}",
+                out.display()
+            );
+            eprintln!(
+                "[speak config={} phones={} elapsed={:.1}ms]",
+                cfg_path.display(),
+                engine.config.phones.len(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            return;
+        }
         _ => {}
     }
 
-    let w_path = weights_path.unwrap_or_else(|| {
-        eprintln!("error: --weights <model.safetensors> is required");
-        std::process::exit(1);
-    });
+    let use_dummy_weights = dummy_weights && matches!(sub, "ask" | "answer" | "pipe" | "generate");
 
     let t_load = Instant::now();
-    let st = SafeTensors::load(&w_path).unwrap_or_else(|e| {
-        eprintln!("failed to load safetensors: {e}");
-        std::process::exit(1);
-    });
-    let tensor_count = st.tensors.len();
-    let total_params = st.total_params();
-    let dtype_summary = st.dtype_summary();
-    let disk_mib = (st.file_bytes as f64) / (1024.0 * 1024.0);
-
-    let model = Pnrlm4Model::from_safetensors(&st).unwrap_or_else(|e| {
-        eprintln!("invalid PNRLM4 weights: {e}");
-        std::process::exit(1);
-    });
-    drop(st);
+    let mut tts_report: Option<(usize, usize, usize, usize)> = None;
+    let (w_path, tensor_count, total_params, dtype_summary, disk_mib, model) = if use_dummy_weights {
+        (
+            PathBuf::from("<in-memory-dummy>"),
+            0usize,
+            0usize,
+            "in-memory dummy F32".to_string(),
+            0.0f64,
+            dummy_pnrlm4_model(),
+        )
+    } else {
+        let w_path = weights_path.unwrap_or_else(|| {
+            eprintln!("error: --weights <model.safetensors> is required");
+            std::process::exit(1);
+        });
+        let st = SafeTensors::load(&w_path).unwrap_or_else(|e| {
+            eprintln!("failed to load safetensors: {e}");
+            std::process::exit(1);
+        });
+        let tensor_count = st.tensors.len();
+        let total_params = st.total_params();
+        let dtype_summary = st.dtype_summary();
+        let disk_mib = (st.file_bytes as f64) / (1024.0 * 1024.0);
+        if sub == "inspect" && st.has_prefix("tts.") {
+            tts_report = Some(tts_tensor_report(&st));
+        }
+        let model = Pnrlm4Model::from_safetensors(&st).unwrap_or_else(|e| {
+            eprintln!("invalid PNRLM4 weights: {e}");
+            std::process::exit(1);
+        });
+        (
+            w_path,
+            tensor_count,
+            total_params,
+            dtype_summary,
+            disk_mib,
+            model,
+        )
+    };
 
     if sub == "inspect" {
         let slow = model.slow_channel_coords(profile.slow_decay_thresh);
+        let arch = if tts_report.is_some() {
+            "MinidoraForJapaneseSpeech (PNRLM4 + WSP-JA 24kHz Japanese TTS)".to_string()
+        } else {
+            model.arch_name().to_string()
+        };
         println!(
             "file: {} ({:.2} MiB on-disk)\narchitecture: {}\ntensors: {} ({})\ntotal_params: {} (runtime weights={:.2} MiB, native_f16c={}, 100% frozen)\nagent_state: {} KiB/agent F32 ({} KiB/agent in .bswarm FP16)\nslow_channels (a >= {:.2}): {}/1024 dims",
             w_path.display(),
             disk_mib,
-            model.arch_name(),
+            arch,
             tensor_count,
             dtype_summary,
             total_params,
@@ -571,6 +946,12 @@ fn main() {
             profile.slow_decay_thresh,
             slow.len()
         );
+        if let Some((text_n, text_p, speech_n, speech_p)) = tts_report {
+            println!(
+                "  tts_head: speech tensors={speech_n} params={speech_p} | text tensors={text_n} params={text_p} | sample_rate={}Hz",
+                babelea_minidora::audio::DEFAULT_SAMPLE_RATE
+            );
+        }
         if let Some(ref gla) = model.gla_adapter {
             println!(
                 "  gla_adapter: {} layers (CausalConv1d k=7 + 8-head 32x32 GLA + SwiGLU-1024) | router_weights={:?}",
@@ -624,19 +1005,148 @@ fn main() {
 
     match sub {
         "ask" => {
-            let dir = memory_dir.unwrap_or_else(|| {
+            if remote.is_none() && memory_dir.is_none() {
                 eprintln!("error: --memory <repo_dir> is required for ask");
                 std::process::exit(1);
-            });
+            }
             if query.is_empty() {
                 eprintln!("error: --query <text> is required for ask");
                 std::process::exit(1);
             }
             let t0 = Instant::now();
-            let entries = load_memory_repo(&dir).unwrap_or_else(|e| {
-                eprintln!("load error: {e}");
-                std::process::exit(1);
-            });
+            let entries: Vec<MemoryEntry> = match memory_dir.as_deref() {
+                Some(dir) => load_memory_repo(dir).unwrap_or_else(|e| {
+                    eprintln!("load error: {e}");
+                    std::process::exit(1);
+                }),
+                None => Vec::new(),
+            };
+
+            if let Some(ref addr) = remote {
+                let receiver =
+                    connect_receiver(addr, l1_cache_mb, max_classification, !no_compress);
+                let active_domain = *domains.first().unwrap_or(&1u16);
+                match decoder {
+                    DecoderBackend::Engram => {
+                        let (core_premise, evidence_slots) =
+                            match receiver.prefetch(&query, &domains, budget_u16(budget)) {
+                                Ok(snap) => remote_grounded_slots(
+                                    &snap,
+                                    &entries,
+                                    &query,
+                                    &domains,
+                                    budget,
+                                    max_classification,
+                                    today.as_deref(),
+                                    audience.as_deref(),
+                                    cfg.topology.max_non_shared_slots(),
+                                ),
+                                Err(_) => (String::new(), Vec::new()),
+                            };
+                        if show_injected {
+                            eprintln!(
+                                "--- l1 remote slots ({} slots, epoch={}) ---",
+                                evidence_slots.len(),
+                                receiver.last_shard_epoch()
+                            );
+                            if !core_premise.is_empty() {
+                                eprintln!("  [core] {core_premise}");
+                            }
+                            for (si, (sl, elig)) in evidence_slots.iter().enumerate() {
+                                let kind = if *elig { "fact/ep" } else { "intent" };
+                                eprintln!("  [slot {si} ({kind})] {sl}");
+                            }
+                        }
+                        let source: &dyn KnowledgeSource = &receiver;
+                        let ans = engine.generate_grounded_with_l1(
+                            &core_premise,
+                            &evidence_slots,
+                            &query,
+                            &cfg,
+                            copy_boost,
+                            Some(source),
+                            active_domain,
+                        );
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "[l1-remote+engram topology={topo_label} agents={n_agents} eff={eff_m:.2}M addr={addr} epoch={} domains={domains:?} slots={} load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
+                            receiver.last_shard_epoch(),
+                            evidence_slots.len()
+                        );
+                        println!("{ans}");
+                    }
+                    DecoderBackend::Raw => {
+                        let slots = match receiver.prefetch(&query, &domains, budget_u16(budget)) {
+                            Ok(snap) => remote_grounded_slots(
+                                &snap,
+                                &entries,
+                                &query,
+                                &domains,
+                                budget,
+                                max_classification,
+                                today.as_deref(),
+                                audience.as_deref(),
+                                cfg.topology.max_non_shared_slots(),
+                            )
+                            .1,
+                            Err(_) => Vec::new(),
+                        };
+                        let slot_texts: Vec<String> =
+                            slots.into_iter().map(|(txt, _)| txt).collect();
+                        let aligned_prompt =
+                            build_aligned_assistant_prompt_for_model(&model, &query);
+                        let ans = engine.generate_with_non_shared_contexts(
+                            &slot_texts,
+                            &aligned_prompt,
+                            &cfg,
+                        );
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "[l1-remote+raw topology={topo_label} agents={n_agents} eff={eff_m:.2}M addr={addr} epoch={} domains={domains:?} slots={} load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
+                            receiver.last_shard_epoch(),
+                            slot_texts.len()
+                        );
+                        println!("{ans}");
+                    }
+                    DecoderBackend::Exoskeleton | DecoderBackend::Hybrid => {
+                        let is_hybrid = matches!(decoder, DecoderBackend::Hybrid);
+                        let exo = if is_hybrid {
+                            MinidoraExoskeleton::new_hybrid(&engine, profile.clone())
+                        } else {
+                            MinidoraExoskeleton::new(&engine, profile.clone())
+                        };
+                        let mut repack_ctrl = RepackController::new(RepackConfig::default());
+                        let out = exo.answer_with_receiver(
+                            &query,
+                            &entries,
+                            &receiver,
+                            &domains,
+                            budget,
+                            max_classification,
+                            today.as_deref(),
+                            audience.as_deref(),
+                            external_error.as_deref(),
+                            Some(&mut repack_ctrl),
+                            &cfg,
+                        );
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "[l1-remote+{} topology={topo_label} agents={n_agents} eff={eff_m:.2}M addr={addr} epoch={} domains={domains:?} mem_tok={}/{} slots={} res={:.3} gated={} load={load_ms:.1}ms exec={elapsed_ms:.1}ms]",
+                            if is_hybrid { "hybrid" } else { "exoskeleton" },
+                            receiver.last_shard_epoch(),
+                            out.used_tokens,
+                            budget,
+                            out.active_slots,
+                            out.top_resonance,
+                            out.gated
+                        );
+                        println!("{}", out.answer);
+                    }
+                }
+                receiver.shutdown();
+                return;
+            }
+
             let inj = inject_within_budget(
                 &entries,
                 &query,
@@ -755,6 +1265,103 @@ fn main() {
                 std::process::exit(1);
             }
             let t0 = Instant::now();
+            if let Some(ref addr) = remote {
+                let entries: Vec<MemoryEntry> = match memory_dir.as_deref() {
+                    Some(dir) => load_memory_repo(dir).unwrap_or_else(|e| {
+                        eprintln!("load error: {e}");
+                        std::process::exit(1);
+                    }),
+                    None => Vec::new(),
+                };
+                let receiver =
+                    connect_receiver(addr, l1_cache_mb, max_classification, !no_compress);
+                match decoder {
+                    DecoderBackend::Engram | DecoderBackend::Raw => {
+                        let slots = match receiver.prefetch(&query, &domains, budget_u16(budget)) {
+                            Ok(snap) => remote_grounded_slots(
+                                &snap,
+                                &entries,
+                                &query,
+                                &domains,
+                                budget,
+                                max_classification,
+                                today.as_deref(),
+                                audience.as_deref(),
+                                cfg.topology.max_non_shared_slots(),
+                            ),
+                            Err(_) => (String::new(), Vec::new()),
+                        };
+                        let (ans, injected) = if matches!(decoder, DecoderBackend::Raw) {
+                            let slot_texts: Vec<String> =
+                                slots.1.iter().map(|(txt, _)| txt.clone()).collect();
+                            let aligned = build_aligned_assistant_prompt_for_model(&model, &query);
+                            let text =
+                                engine.generate_with_non_shared_contexts(&slot_texts, &aligned, &cfg);
+                            let injected = estimate_o200k_tokens(&slot_texts.join("\n"));
+                            (text, injected)
+                        } else {
+                            let text = engine.generate_grounded_with_l1(
+                                &slots.0,
+                                &slots.1,
+                                &query,
+                                &cfg,
+                                copy_boost,
+                                Some(&receiver as &dyn KnowledgeSource),
+                                *domains.first().unwrap_or(&1u16),
+                            );
+                            let injected = estimate_o200k_tokens(&slots.0);
+                            (text, injected)
+                        };
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "[l1-remote+{} topology={topo_label} agents={n_agents} eff={eff_m:.2}M addr={addr} epoch={} domains={domains:?} injected_tok={injected} load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
+                            if matches!(decoder, DecoderBackend::Raw) {
+                                "raw"
+                            } else {
+                                "engram"
+                            },
+                            receiver.last_shard_epoch()
+                        );
+                        println!("{ans}");
+                    }
+                    DecoderBackend::Exoskeleton | DecoderBackend::Hybrid => {
+                        let is_hybrid = matches!(decoder, DecoderBackend::Hybrid);
+                        let exo = if is_hybrid {
+                            MinidoraExoskeleton::new_hybrid(&engine, profile.clone())
+                        } else {
+                            MinidoraExoskeleton::new(&engine, profile.clone())
+                        };
+                        let mut repack_ctrl = RepackController::new(RepackConfig::default());
+                        let out = exo.answer_with_receiver(
+                            &query,
+                            &entries,
+                            &receiver,
+                            &domains,
+                            budget,
+                            max_classification,
+                            today.as_deref(),
+                            audience.as_deref(),
+                            external_error.as_deref(),
+                            Some(&mut repack_ctrl),
+                            &cfg,
+                        );
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "[l1-remote+{} topology={topo_label} agents={n_agents} eff={eff_m:.2}M addr={addr} epoch={} domains={domains:?} mem_tok={}/{} slots={} res={:.3} gated={} load={load_ms:.1}ms exec={elapsed_ms:.1}ms]",
+                            if is_hybrid { "hybrid" } else { "exoskeleton" },
+                            receiver.last_shard_epoch(),
+                            out.used_tokens,
+                            budget,
+                            out.active_slots,
+                            out.top_resonance,
+                            out.gated
+                        );
+                        println!("{}", out.answer);
+                    }
+                }
+                receiver.shutdown();
+                return;
+            }
             let (ans, gated, used_toks) = match decoder {
                 DecoderBackend::Engram => answer_babelea_pack_with_boost(
                     &engine, &query, &pack, "high", budget, copy_boost, &cfg,
@@ -788,10 +1395,20 @@ fn main() {
             let stdin = io::stdin();
             let stdout = io::stdout();
             let mut out = io::BufWriter::new(stdout.lock());
+            let remote_receiver = remote
+                .as_deref()
+                .map(|addr| connect_receiver(addr, l1_cache_mb, max_classification, !no_compress));
+            let local_entries: Vec<MemoryEntry> = match memory_dir.as_deref() {
+                Some(dir) => load_memory_repo(dir).unwrap_or_else(|e| {
+                    eprintln!("load error: {e}");
+                    std::process::exit(1);
+                }),
+                None => Vec::new(),
+            };
             let exo = if matches!(decoder, DecoderBackend::Hybrid) {
-                MinidoraExoskeleton::new_hybrid(&engine, profile)
+                MinidoraExoskeleton::new_hybrid(&engine, profile.clone())
             } else {
-                MinidoraExoskeleton::new(&engine, profile)
+                MinidoraExoskeleton::new(&engine, profile.clone())
             };
             for (line_idx, line_res) in stdin.lock().lines().enumerate() {
                 let Ok(line) = line_res else { break };
@@ -812,24 +1429,93 @@ fn main() {
                     query.as_str()
                 };
                 let t0 = Instant::now();
-                let (ans, gated, used_toks, res_score) = match decoder {
-                    DecoderBackend::Engram => {
-                        let (a, g, u) = answer_babelea_pack_with_boost(
-                            &engine,
-                            q,
-                            &rec.pack,
-                            &rec.confidence,
-                            budget,
-                            copy_boost,
-                            &cfg,
-                        );
-                        (a, g, u, 1.0f32)
-                    }
-                    _ => {
-                        let r = exo.answer_raw_pack(q, &rec.pack, &rec.confidence, budget, &cfg);
-                        (r.answer, r.gated, r.used_tokens, r.top_resonance)
-                    }
-                };
+                let (ans, gated, used_toks, res_score) =
+                    if let Some(ref receiver) = remote_receiver {
+                        match decoder {
+                            DecoderBackend::Engram | DecoderBackend::Raw => {
+                                let slots =
+                                    match receiver.prefetch(q, &domains, budget_u16(budget)) {
+                                        Ok(snap) => remote_grounded_slots(
+                                            &snap,
+                                            &local_entries,
+                                            q,
+                                            &domains,
+                                            budget,
+                                            max_classification,
+                                            today.as_deref(),
+                                            audience.as_deref(),
+                                            cfg.topology.max_non_shared_slots(),
+                                        ),
+                                        Err(_) => (String::new(), Vec::new()),
+                                    };
+                                let source: &dyn KnowledgeSource = receiver;
+                                let (text, injected) = if matches!(decoder, DecoderBackend::Raw) {
+                                    let slot_texts: Vec<String> =
+                                        slots.1.iter().map(|(txt, _)| txt.clone()).collect();
+                                    let aligned =
+                                        build_aligned_assistant_prompt_for_model(&model, q);
+                                    let text = engine.generate_with_non_shared_contexts(
+                                        &slot_texts,
+                                        &aligned,
+                                        &cfg,
+                                    );
+                                    let injected = estimate_o200k_tokens(&slot_texts.join("\n"));
+                                    (text, injected)
+                                } else {
+                                    let text = engine.generate_grounded_with_l1(
+                                        &slots.0,
+                                        &slots.1,
+                                        q,
+                                        &cfg,
+                                        copy_boost,
+                                        Some(source),
+                                        *domains.first().unwrap_or(&1u16),
+                                    );
+                                    let injected = estimate_o200k_tokens(&slots.0);
+                                    (text, injected)
+                                };
+                                (text, false, injected, 1.0f32)
+                            }
+                            DecoderBackend::Exoskeleton | DecoderBackend::Hybrid => {
+                                let mut repack_ctrl =
+                                    RepackController::new(RepackConfig::default());
+                                let r = exo.answer_with_receiver(
+                                    q,
+                                    &local_entries,
+                                    receiver,
+                                    &domains,
+                                    budget,
+                                    max_classification,
+                                    today.as_deref(),
+                                    audience.as_deref(),
+                                    external_error.as_deref(),
+                                    Some(&mut repack_ctrl),
+                                    &cfg,
+                                );
+                                (r.answer, r.gated, r.used_tokens, r.top_resonance)
+                            }
+                        }
+                    } else {
+                        match decoder {
+                            DecoderBackend::Engram => {
+                                let (a, g, u) = answer_babelea_pack_with_boost(
+                                    &engine,
+                                    q,
+                                    &rec.pack,
+                                    &rec.confidence,
+                                    budget,
+                                    copy_boost,
+                                    &cfg,
+                                );
+                                (a, g, u, 1.0f32)
+                            }
+                            _ => {
+                                let r =
+                                    exo.answer_raw_pack(q, &rec.pack, &rec.confidence, budget, &cfg);
+                                (r.answer, r.gated, r.used_tokens, r.top_resonance)
+                            }
+                        }
+                    };
                 let reader_us = t0.elapsed().as_micros();
                 let _ = writeln!(
                     out,
@@ -847,6 +1533,9 @@ fn main() {
                     reader_us
                 );
                 let _ = out.flush();
+            }
+            if let Some(receiver) = remote_receiver {
+                receiver.shutdown();
             }
         }
         "tune" => {
@@ -1099,6 +1788,107 @@ fn parse_agent_list(raw: &str) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
+fn parse_domain_list(raw: &str) -> Result<Vec<u16>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let d: u16 = trimmed
+            .parse()
+            .map_err(|_| format!("invalid domain id '{trimmed}' in --domains"))?;
+        out.push(d);
+    }
+    if out.is_empty() {
+        return Err("--domains requires at least one integer in 0..=65535".to_string());
+    }
+    Ok(out)
+}
+
+fn budget_u16(budget: usize) -> u16 {
+    budget.clamp(1, u16::MAX as usize) as u16
+}
+
+fn connect_receiver(
+    addr: &str,
+    l1_cache_mb: usize,
+    max_classification: u8,
+    compress: bool,
+) -> RepresentativeReceiver {
+    let rcfg = ReceiverConfig {
+        addr: addr.to_string(),
+        max_cache_bytes: l1_cache_mb.saturating_mul(1024 * 1024).max(64 * 1024),
+        max_classification,
+        compress,
+        ..ReceiverConfig::default()
+    };
+    let receiver = RepresentativeReceiver::start(rcfg);
+    // The TCP connect manager runs off-thread; give it a moment so the first
+    // `prefetch` does not race an unestablished connection.
+    std::thread::sleep(Duration::from_millis(30));
+    receiver
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remote_grounded_slots(
+    snap: &L1CacheSnapshot,
+    local_entries: &[MemoryEntry],
+    query: &str,
+    domains: &[u16],
+    budget: usize,
+    max_classification: u8,
+    today_iso: Option<&str>,
+    audience_filter: Option<&str>,
+    max_slots: usize,
+) -> (String, Vec<(String, bool)>) {
+    let limit = max_slots.max(1);
+    let remote_chunks: Vec<(&CachedChunkMeta, &[[u8; 3]])> = snap
+        .select_chunks_for_domains(domains, max_classification, limit)
+        .into_iter()
+        .filter_map(|i| {
+            snap.chunks
+                .get(i)
+                .map(|meta| (meta, snap.chunk_pixels(meta)))
+        })
+        .collect();
+    let merged = merge_four_layers_within_budget(
+        local_entries,
+        &remote_chunks,
+        query,
+        budget,
+        max_classification,
+        today_iso,
+        audience_filter,
+    );
+    let core_fused = merged.core_fused;
+    let slots = merged
+        .ordered_items
+        .into_iter()
+        .take(limit)
+        .map(|(text, role, _, _)| (text, role != SlotRole::Intention))
+        .collect();
+    (core_fused, slots)
+}
+
+/// `(text tensors, text params, speech tensors, speech params)` split of a safetensors file.
+fn tts_tensor_report(st: &SafeTensors) -> (usize, usize, usize, usize) {
+    let mut text_n = 0usize;
+    let mut text_p = 0usize;
+    let mut speech_n = 0usize;
+    let mut speech_p = 0usize;
+    for (name, t) in st.tensors.iter() {
+        if name.starts_with("tts.") {
+            speech_n += 1;
+            speech_p += t.numel();
+        } else {
+            text_n += 1;
+            text_p += t.numel();
+        }
+    }
+    (text_n, text_p, speech_n, speech_p)
+}
+
 fn dummy_pnrlm4_model() -> Pnrlm4Model {
     let mut blocks = Vec::with_capacity(NL);
     for l in 0..NL {
@@ -1158,9 +1948,11 @@ mod tests {
     fn test_bench_dummy_model_smoke() {
         let model = dummy_pnrlm4_model();
         let engine = SwarmEngine::new(&model, None);
-        let mut cfg = SwarmConfig::default();
-        cfg.topology = SwarmTopology::with_agents_and_fanout(4, DEFAULT_TREE_FANOUT).unwrap();
-        cfg.max_pixels = 4;
+        let cfg = SwarmConfig {
+            topology: SwarmTopology::with_agents_and_fanout(4, DEFAULT_TREE_FANOUT).unwrap(),
+            max_pixels: 4,
+            ..SwarmConfig::default()
+        };
         let out = engine.generate_with_non_shared_contexts(&[], "bench", &cfg);
         assert!(!out.is_empty());
     }
