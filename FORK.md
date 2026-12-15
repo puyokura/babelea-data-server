@@ -1,6 +1,6 @@
 # Fork Notes
 
-- **Upstream Base**: [`Babelea/Babelea-Minidora`](https://github.com/Babelea/Babelea-Minidora) (`v0.8.0`, commit `f2a7651`, MIT License; see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+- **Upstream Base**: [`Babelea/Babelea-Minidora`](https://github.com/Babelea/Babelea-Minidora) (`v0.8.1`, commit `21e51b3`, MIT License; see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 - **Upstream Remote**: `git remote add upstream https://github.com/Babelea/Babelea-Minidora.git`
 - **Related Upstream Specifications Followed**:
   - [`Babelea/Babelea`](https://github.com/Babelea/Babelea) (`SPEC §8` closed-class deterministic `REPACK` identifier extraction in `src/repack.rs`).

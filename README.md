@@ -1,10 +1,10 @@
 # babelea-data-server
 
-Fork of [`Babelea/Babelea-Minidora`](https://github.com/Babelea/Babelea-Minidora) (`v0.8.0`, MIT, zero external crate dependencies) extended with a two-tier L2 Knowledge Server / L1 Representative Receiver (`BDAT` binary TCP protocol + `.bshard` static knowledge shards) and native pure-Rust support for updated [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora) (`b2ff79a`, 3.42M & 8.17M FP16/F32) and [`summerAIO/Minidora-Audio`](https://huggingface.co/summerAIO/Minidora-Audio) (`9b5b140`, 24 kHz Japanese TTS).
+Official fork of [`Babelea/Babelea-Minidora`](https://github.com/Babelea/Babelea-Minidora) (`v0.8.1`, MIT, zero external crate dependencies; see [FORK.md](FORK.md) and [NOTICE](NOTICE)) extended with a two-tier L2 Knowledge Server / L1 Representative Receiver (`BDAT` binary TCP protocol + `.bshard` static knowledge shards) and native pure-Rust support for updated [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora) (`b2ff79a`, 3.42M & 8.17M FP16/F32) and [`summerAIO/Minidora-Audio`](https://huggingface.co/summerAIO/Minidora-Audio) (`9b5b140`, 24 kHz Japanese TTS).
 
 ## Upstream Lineage
 
-- **Base Engine (`v0.8.0`, verbatim upstream core)**: [`Babelea/Babelea-Minidora`](https://github.com/Babelea/Babelea-Minidora) — Native FP16 (`F16C + AVX2 + FMA`) dual-architecture runtime (`PNRLM4ForByteRGB` 3.42M & `MiniDoraGLACommModel` 8.17M), `.bvocab` Cholesky Ridge vocabulary layer (`src/vocab_layer.rs`), codebase AST call-graph distiller (`src/code_ast.rs`), persistent `.bswarm` stigmergy (`src/stigmergy.rs`), and zero-training reasoning layer (`src/reasoning.rs`).
+- **Base Engine (`v0.8.1`, verbatim upstream core)**: [`Babelea/Babelea-Minidora`](https://github.com/Babelea/Babelea-Minidora) — Native FP16 (`F16C + AVX2 + FMA`) dual-architecture runtime (`PNRLM4ForByteRGB` 3.42M with `8x32x32` Virtual GLA KV bank + L3-resident `7.55 MiB` F16C weights & `MiniDoraGLACommModel` 8.17M), `.bvocab` Cholesky Ridge vocabulary layer (`src/vocab_layer.rs`), codebase AST call-graph distiller (`src/code_ast.rs`), persistent `.bswarm` stigmergy (`src/stigmergy.rs`), and zero-training reasoning layer (`src/reasoning.rs`).
 - **Deterministic Repack & Neveremem Specs**: Aligned with [`Babelea/Babelea`](https://github.com/Babelea/Babelea) (`SPEC §8` closed-class identifier extraction in `src/repack.rs`) and [`deshihito/neveremem`](https://github.com/deshihito/neveremem) (100-token structural memory engine in `src/neveremem.rs`).
 - **Fork Extensions (Zero External Crates, Zero `unsafe`)**:
   - **L2 Knowledge Server (`serve`, `build-shard`)**: Immutable `.bshard` shards (CRC32C header, FNV-1a64 BM25 + trigger index, RGB-3 arena), `BDAT` TCP framing with LZSS compression, and zero-downtime manifest hot-swap (`src/net_proto.rs`, `src/dataset_server.rs`).
@@ -101,7 +101,7 @@ Pass `--dummy-weights` to `ask` / `answer` / `pipe` / `generate` for offline smo
 
 ## Measured Results (Windows 11, `--release`, Frozen Checkpoints)
 
-- **Tests**: `cargo test --release --all-targets` — 94 passed (92 lib + 2 main), 0 failed, 0 compiler warnings.
+- **Tests**: `cargo test --release --all-targets` — 95 passed (93 lib + 2 main), 0 failed, 0 compiler warnings.
 - **Updated `summerAIO/minidora` (`b2ff79a`, 3.42M F32)**:
   - `examples/sample_qa_bench.jsonl` (6 cases): F1 `1.0000`
   - `examples/hard_qa_bench.jsonl` (40 cases): F1 `0.9983`
