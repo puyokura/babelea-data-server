@@ -1,6 +1,6 @@
-# babelea-data-server
+# babelea-minidora-remote
 
-Official fork of [`Babelea/Babelea-Minidora`](https://github.com/Babelea/Babelea-Minidora) (`v0.8.1`, MIT, zero external crate dependencies; see [FORK.md](FORK.md) and [NOTICE](NOTICE)) extended with a two-tier L2 Knowledge Server / L1 Representative Receiver (`BDAT` binary TCP protocol + `.bshard` static knowledge shards) and native pure-Rust support for updated [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora) (`b2ff79a`, 3.42M & 8.17M FP16/F32) and [`summerAIO/Minidora-Audio`](https://huggingface.co/summerAIO/Minidora-Audio) (`9b5b140`, 24 kHz Japanese TTS).
+Run frozen `summerAIO/minidora` locally while hosting shared static knowledge on a standalone L2 server (`serve` / `--remote`). Official fork of [`Babelea/Babelea-Minidora`](https://github.com/Babelea/Babelea-Minidora) (`v0.8.1`, MIT, zero external crate dependencies; see [FORK.md](FORK.md) and [NOTICE](NOTICE)) adding a zero-dependency L2 Knowledge Server / L1 Representative Receiver (`BDAT` binary TCP + `.bshard`) and pure-Rust support for updated [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora) (`b2ff79a`, 3.42M & 8.17M FP16/F32) and [`summerAIO/Minidora-Audio`](https://huggingface.co/summerAIO/Minidora-Audio) (`9b5b140`, 24 kHz Japanese TTS).
 
 ## Upstream Lineage
 

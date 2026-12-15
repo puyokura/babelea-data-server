@@ -8,7 +8,7 @@
 
 ## Purpose of This Fork
 
-Extend frozen `Babelea-Minidora` with a zero-dependency two-tier knowledge serving architecture (L2 Knowledge Server + L1 Representative Receiver) and native pure-Rust support for updated `summerAIO/minidora` (`b2ff79a`) and `summerAIO/Minidora-Audio` (`9b5b140`, 24 kHz Japanese TTS) while preserving upstream core modules untouched wherever possible.
+Keep the frozen `Minidora` model running locally on the client while allowing shared static knowledge to be hosted on a standalone L2 server (`serve` / `--remote`), and add native pure-Rust support for updated `summerAIO/minidora` (`b2ff79a`) and `summerAIO/Minidora-Audio` (`9b5b140`, 24 kHz Japanese TTS) while preserving upstream core modules untouched wherever possible.
 
 ## Upstream Verbatim Modules (Unmodified)
 
