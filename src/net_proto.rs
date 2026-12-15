@@ -29,6 +29,11 @@ pub const FLAG_BUDGET_TRUNCATED: u16 = 0x0008;
 /// High-priority request/response.
 pub const FLAG_HIGH_PRIORITY: u16 = 0x0010;
 
+/// Error status: authentication missing or invalid.
+pub const ERR_UNAUTHORIZED: u16 = 401;
+/// Error status: ingest requested on a read-only server.
+pub const ERR_READ_ONLY: u16 = 403;
+
 /// Maximum trigger IDs carried by a single `WireChunk`.
 const MAX_CHUNK_TRIGGERS: usize = 16;
 /// Maximum `ident_keys` entries in `RepackReq`.
@@ -91,6 +96,126 @@ pub const fn fnv1a64(bytes: &[u8]) -> u64 {
         i += 1;
     }
     h
+}
+
+/// SHA-256 round constants (FIPS 180-4).
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
+    0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
+    0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
+    0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+    0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
+    0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+    0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
+    0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded: Vec<u8> = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let base = i * 4;
+            *word = u32::from_be_bytes([
+                chunk[base],
+                chunk[base + 1],
+                chunk[base + 2],
+                chunk[base + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let mut a = state[0];
+        let mut b = state[1];
+        let mut c = state[2];
+        let mut d = state[3];
+        let mut e = state[4];
+        let mut f = state[5];
+        let mut g = state[6];
+        let mut h = state[7];
+
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Proof sent in `AuthReq`: `SHA-256("babelea-bbl2-auth-v1:" || token)`.
+pub fn auth_proof_for_token(token: &str) -> [u8; 32] {
+    const PREFIX: &[u8] = b"babelea-bbl2-auth-v1:";
+    let mut data = Vec::with_capacity(PREFIX.len() + token.len());
+    data.extend_from_slice(PREFIX);
+    data.extend_from_slice(token.as_bytes());
+    sha256(&data)
+}
+
+/// Constant-time equality check for two 32-byte digests.
+pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (left, right) in a.iter().zip(b.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
 }
 
 /// Protocol errors.
@@ -185,6 +310,10 @@ pub enum Opcode {
     RepackResp = 0x83,
     Ping = 0x04,
     Pong = 0x84,
+    AuthReq = 0x06,
+    AuthResp = 0x86,
+    IngestReq = 0x07,
+    IngestResp = 0x87,
     ErrorResp = 0x7F,
 }
 
@@ -200,9 +329,18 @@ impl Opcode {
             0x83 => Ok(Opcode::RepackResp),
             0x04 => Ok(Opcode::Ping),
             0x84 => Ok(Opcode::Pong),
+            0x06 => Ok(Opcode::AuthReq),
+            0x86 => Ok(Opcode::AuthResp),
+            0x07 => Ok(Opcode::IngestReq),
+            0x87 => Ok(Opcode::IngestResp),
             0x7F => Ok(Opcode::ErrorResp),
             other => Err(ProtoError::InvalidOpcode(other)),
         }
+    }
+
+    /// Return the wire byte for this opcode.
+    pub const fn as_u8(self) -> u8 {
+        self as u8
     }
 }
 
@@ -1163,6 +1301,148 @@ impl ErrorResp {
     }
 }
 
+/// AUTH request payload: 32-byte proof of the shared secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthReq {
+    pub proof: [u8; 32],
+}
+
+impl AuthReq {
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.proof);
+        Ok(())
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < 32 {
+            return Err(ProtoError::TruncatedFrame);
+        }
+        if buf.len() > 32 {
+            return Err(ProtoError::InvalidPayload("trailing bytes in AuthReq"));
+        }
+        let mut proof = [0u8; 32];
+        proof.copy_from_slice(&buf[..32]);
+        Ok(AuthReq { proof })
+    }
+}
+
+/// AUTH response payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthResp {
+    pub status: u8,
+}
+
+impl AuthResp {
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.push(self.status);
+        Ok(())
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.is_empty() {
+            return Err(ProtoError::TruncatedFrame);
+        }
+        if buf.len() > 1 {
+            return Err(ProtoError::InvalidPayload("trailing bytes in AuthResp"));
+        }
+        Ok(AuthResp { status: buf[0] })
+    }
+}
+
+/// INGRESS request payload pushing one fact into a live overlay domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IngestReq {
+    pub domain_id: u16,
+    pub role: SlotRole,
+    pub classification: u8,
+    pub text: String,
+    pub keywords: Vec<String>,
+}
+
+impl IngestReq {
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        if self.keywords.len() > u16::MAX as usize {
+            return Err(ProtoError::InvalidPayload("keyword_count exceeds u16"));
+        }
+        let mut buf = Vec::new();
+        put_u16(&mut buf, self.domain_id);
+        buf.push(slot_role_to_u8(self.role));
+        buf.push(self.classification);
+        encode_len_u16_str(&mut buf, &self.text)?;
+        put_u16(&mut buf, self.keywords.len() as u16);
+        for keyword in &self.keywords {
+            encode_len_u16_str(&mut buf, keyword)?;
+        }
+        out.extend_from_slice(&buf);
+        Ok(())
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < 4 {
+            return Err(ProtoError::TruncatedFrame);
+        }
+        let domain_id = get_u16(buf, 0)?;
+        let role = slot_role_from_u8(buf[2])?;
+        let classification = buf[3];
+        let mut cursor = 4usize;
+        let text = read_len_u16_utf8(buf, &mut cursor)?;
+        let keyword_count = get_u16(buf, cursor)? as usize;
+        cursor = cursor
+            .checked_add(2)
+            .ok_or(ProtoError::TruncatedFrame)?;
+        let mut keywords = Vec::with_capacity(keyword_count);
+        for _ in 0..keyword_count {
+            keywords.push(read_len_u16_utf8(buf, &mut cursor)?);
+        }
+        if cursor != buf.len() {
+            return Err(ProtoError::InvalidPayload("trailing bytes in IngestReq"));
+        }
+        Ok(IngestReq {
+            domain_id,
+            role,
+            classification,
+            text,
+            keywords,
+        })
+    }
+}
+
+/// INGRESS response payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IngestResp {
+    pub status: u8,
+    pub shard_epoch: u32,
+    pub chunk_id: u64,
+    pub added_chunks: u32,
+}
+
+impl IngestResp {
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        let mut buf = Vec::with_capacity(17);
+        buf.push(self.status);
+        put_u32(&mut buf, self.shard_epoch);
+        put_u64(&mut buf, self.chunk_id);
+        put_u32(&mut buf, self.added_chunks);
+        out.extend_from_slice(&buf);
+        Ok(())
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < 17 {
+            return Err(ProtoError::TruncatedFrame);
+        }
+        if buf.len() > 17 {
+            return Err(ProtoError::InvalidPayload("trailing bytes in IngestResp"));
+        }
+        Ok(IngestResp {
+            status: buf[0],
+            shard_epoch: get_u32(buf, 1)?,
+            chunk_id: get_u64(buf, 5)?,
+            added_chunks: get_u32(buf, 13)?,
+        })
+    }
+}
+
 /// PING / PONG payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PingPayload {
@@ -1571,6 +1851,119 @@ mod tests {
             resp.encode(&mut resp_buf, compress).unwrap();
             assert_eq!(RepackResp::decode(&resp_buf, compress).unwrap(), resp);
         }
+    }
+
+    #[test]
+    fn sha256_nist_abc_vector() {
+        let digest = sha256(b"abc");
+        let expected = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ];
+        assert_eq!(digest, expected);
+        let empty = sha256(b"");
+        assert_eq!(
+            empty[..4],
+            [0xe3, 0xb0, 0xc4, 0x42],
+            "empty string SHA-256 prefix mismatch"
+        );
+        let proof = auth_proof_for_token("s3cr3t-test-token");
+        assert_ne!(proof, sha256(b"s3cr3t-test-token"));
+        assert_eq!(proof, sha256(b"babelea-bbl2-auth-v1:s3cr3t-test-token"));
+    }
+
+    #[test]
+    fn constant_time_eq_32_matches_digests() {
+        let mut left = auth_proof_for_token("token-a");
+        let left_copy = left;
+        assert!(constant_time_eq_32(&left, &left_copy));
+        left[31] ^= 0x80;
+        assert!(!constant_time_eq_32(&left, &left_copy));
+        let mut differing = left_copy;
+        differing[0] ^= 0x01;
+        assert!(!constant_time_eq_32(&left, &differing));
+    }
+
+    #[test]
+    fn auth_req_resp_roundtrip() {
+        let req = AuthReq {
+            proof: auth_proof_for_token("secret"),
+        };
+        let mut buf = Vec::new();
+        req.encode(&mut buf).unwrap();
+        assert_eq!(buf.len(), 32);
+        assert_eq!(AuthReq::decode(&buf).unwrap(), req);
+        assert!(matches!(
+            AuthReq::decode(&buf[..31]),
+            Err(ProtoError::TruncatedFrame)
+        ));
+        buf.push(0);
+        assert!(matches!(
+            AuthReq::decode(&buf),
+            Err(ProtoError::InvalidPayload(_))
+        ));
+
+        let resp = AuthResp { status: 0 };
+        let mut buf = Vec::new();
+        resp.encode(&mut buf).unwrap();
+        assert_eq!(buf.len(), 1);
+        assert_eq!(AuthResp::decode(&buf).unwrap(), resp);
+        assert!(matches!(
+            AuthResp::decode(&[]),
+            Err(ProtoError::TruncatedFrame)
+        ));
+        assert!(matches!(
+            AuthResp::decode(&[0, 1]),
+            Err(ProtoError::InvalidPayload(_))
+        ));
+    }
+
+    #[test]
+    fn ingest_req_resp_roundtrip() {
+        let req = IngestReq {
+            domain_id: 3,
+            role: SlotRole::Intention,
+            classification: 2,
+            text: "新しい事実は東京リージョンで稼働する。".to_string(),
+            keywords: vec!["東京リージョン".to_string(), "fact".to_string()],
+        };
+        let mut buf = Vec::new();
+        req.encode(&mut buf).unwrap();
+        assert_eq!(IngestReq::decode(&buf).unwrap(), req);
+
+        let mut bad_role = buf.clone();
+        bad_role[2] = 9;
+        assert!(matches!(
+            IngestReq::decode(&bad_role),
+            Err(ProtoError::InvalidSlotRole(9))
+        ));
+        let mut trailing = buf.clone();
+        trailing.push(0);
+        assert!(matches!(
+            IngestReq::decode(&trailing),
+            Err(ProtoError::InvalidPayload(_))
+        ));
+
+        let resp = IngestResp {
+            status: 0,
+            shard_epoch: 42,
+            chunk_id: 0x0003_0000_0000_0007,
+            added_chunks: 2,
+        };
+        let mut resp_buf = Vec::new();
+        resp.encode(&mut resp_buf).unwrap();
+        assert_eq!(resp_buf.len(), 17);
+        assert_eq!(IngestResp::decode(&resp_buf).unwrap(), resp);
+        assert!(matches!(
+            IngestResp::decode(&resp_buf[..16]),
+            Err(ProtoError::TruncatedFrame)
+        ));
+        resp_buf.push(0);
+        assert!(matches!(
+            IngestResp::decode(&resp_buf),
+            Err(ProtoError::InvalidPayload(_))
+        ));
     }
 
     #[test]

@@ -10,7 +10,9 @@
 //! bounds checked so that corrupted input is reported instead of panicking.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -23,10 +25,11 @@ use std::time::Duration;
 use crate::babelea::parse_babelea_jsonl_line;
 use crate::exoskeleton::{extract_content_units, split_clean_sentences, tokenize_search, SlotRole};
 use crate::net_proto::{
-    compress_rgb_lzss, crc32c, decompress_rgb_lzss, fnv1a64, ErrorResp, Frame, Opcode,
-    PrefetchReq, PrefetchResp, RepackReq, RepackResp, TriggerReq, TriggerResp, VocabTriggerId,
-    WireChunk, FLAG_BUDGET_TRUNCATED, FLAG_COMPRESSED_RGB_LZSS, FLAG_HIGH_PRIORITY,
-    FLAG_INSUFFICIENT_U4, FLAG_SHARD_EPOCH_CHANGED,
+    auth_proof_for_token, compress_rgb_lzss, constant_time_eq_32, crc32c, decompress_rgb_lzss,
+    fnv1a64, AuthReq, AuthResp, ErrorResp, Frame, IngestReq, IngestResp, Opcode, PrefetchReq,
+    PrefetchResp, RepackReq, RepackResp, TriggerReq, TriggerResp, VocabTriggerId, WireChunk,
+    ERR_READ_ONLY, ERR_UNAUTHORIZED, FLAG_BUDGET_TRUNCATED, FLAG_COMPRESSED_RGB_LZSS,
+    FLAG_HIGH_PRIORITY, FLAG_INSUFFICIENT_U4, FLAG_SHARD_EPOCH_CHANGED,
 };
 use crate::neveremem::estimate_o200k_tokens;
 use crate::pnrlm4::pack_aligned_rgb3;
@@ -455,6 +458,7 @@ struct ChunkDraft {
     keywords: Vec<String>,
     role: u8,
     access_tier: u8,
+    classification: u8,
     token_cost: u16,
     pixels: Vec<[u8; 3]>,
 }
@@ -464,6 +468,7 @@ fn push_draft(
     text: &str,
     role: u8,
     access_tier: u8,
+    classification: u8,
     keywords: Vec<String>,
 ) {
     let trimmed = text.trim();
@@ -476,6 +481,7 @@ fn push_draft(
         keywords,
         role,
         access_tier,
+        classification,
         token_cost,
         pixels: pack_aligned_rgb3(trimmed),
     });
@@ -510,9 +516,22 @@ pub fn build_shard_bytes(
     shard_epoch: u32,
     inputs: &[ShardBuildInput],
 ) -> Result<(Vec<u8>, ShardBuildStats), String> {
+    let docs: Vec<(&ShardBuildInput, u8)> = inputs
+        .iter()
+        .map(|input| (input, input.access_tier))
+        .collect();
+    build_shard_bytes_classified(domain_id, shard_epoch, &docs, 0)
+}
+
+fn build_shard_bytes_classified(
+    domain_id: u16,
+    shard_epoch: u32,
+    docs: &[(&ShardBuildInput, u8)],
+    chunk_index_base: usize,
+) -> Result<(Vec<u8>, ShardBuildStats), String> {
     let mut drafts: Vec<ChunkDraft> = Vec::new();
 
-    for input in inputs {
+    for &(input, classification) in docs {
         let base_role = role_code_of(&input.role);
         let first_of_input = drafts.len();
         let mut pending_keywords = true;
@@ -543,6 +562,7 @@ pub fn build_shard_bytes(
                         &piece,
                         chunk_role,
                         input.access_tier,
+                        classification,
                         keywords,
                     );
                 }
@@ -555,6 +575,7 @@ pub fn build_shard_bytes(
                 &clean,
                 base_role,
                 input.access_tier,
+                classification,
                 input.keywords.clone(),
             );
         }
@@ -618,10 +639,10 @@ pub fn build_shard_bytes(
         let rgb_offset = arena.len() as u32;
         arena.extend_from_slice(&draft.pixels);
         metas.push(ChunkMeta {
-            chunk_id: chunk_id_for(domain_id, index),
+            chunk_id: chunk_id_for(domain_id, chunk_index_base + index),
             token_cost: draft.token_cost,
             access_tier: draft.access_tier,
-            classification: draft.access_tier,
+            classification: draft.classification,
             role: draft.role,
             trigger_count: triggers.len() as u8,
             rgb_offset,
@@ -1642,6 +1663,137 @@ impl ShardManifest {
 }
 
 // ---------------------------------------------------------------------------
+// Live overlay persistence helpers
+// ---------------------------------------------------------------------------
+
+/// One persisted live-overlay fact together with its classification.
+#[derive(Clone)]
+struct LiveInput {
+    input: ShardBuildInput,
+    classification: u8,
+}
+
+/// One domain's live overlay: raw inputs plus the compiled overlay shard.
+#[derive(Clone)]
+struct LiveOverlay {
+    inputs: Vec<LiveInput>,
+    shard: Arc<LoadedShard>,
+}
+
+fn live_dir_filename(domain_id: u16) -> String {
+    format!("domain_{}.jsonl", domain_id)
+}
+
+fn json_escape_into(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", ch as u32));
+            }
+            ch => out.push(ch),
+        }
+    }
+}
+
+fn encode_live_jsonl_line(
+    role: SlotRole,
+    classification: u8,
+    text: &str,
+    keywords: &[String],
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{{\"role\":{},\"classification\":{},\"text\":\"",
+        role_code_of(&role),
+        classification
+    ));
+    json_escape_into(&mut out, text);
+    out.push_str("\",\"keywords\":[");
+    for (index, keyword) in keywords.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        json_escape_into(&mut out, keyword);
+        out.push('"');
+    }
+    out.push_str("]}");
+    out
+}
+
+fn parse_live_jsonl_line(line: &str) -> Result<(SlotRole, u8, String, Vec<String>), String> {
+    let mut cursor = JsonCursor::new(line);
+    cursor.expect(b'{')?;
+    let mut role_code: Option<u64> = None;
+    let mut classification: Option<u64> = None;
+    let mut text: Option<String> = None;
+    let mut keywords: Vec<String> = Vec::new();
+    loop {
+        cursor.skip_ws();
+        match cursor.peek() {
+            Some(b'}') => {
+                cursor.bump();
+                break;
+            }
+            Some(b',') => {
+                cursor.bump();
+                continue;
+            }
+            Some(_) => {}
+            None => return Err("live jsonl line is truncated".to_string()),
+        }
+        let key = cursor.parse_string()?;
+        cursor.expect(b':')?;
+        match key.as_str() {
+            "role" => role_code = Some(cursor.parse_u64()?),
+            "classification" => classification = Some(cursor.parse_u64()?),
+            "text" => text = Some(cursor.parse_string()?),
+            "keywords" => {
+                cursor.expect(b'[')?;
+                let mut list = Vec::new();
+                loop {
+                    cursor.skip_ws();
+                    match cursor.peek() {
+                        Some(b']') => {
+                            cursor.bump();
+                            break;
+                        }
+                        Some(b',') => {
+                            cursor.bump();
+                            continue;
+                        }
+                        Some(_) => list.push(cursor.parse_string()?),
+                        None => return Err("keywords array is truncated".to_string()),
+                    }
+                }
+                keywords = list;
+            }
+            _ => cursor.skip_value()?,
+        }
+    }
+    let role_code = role_code.ok_or("missing role")?;
+    if role_code > 2 {
+        return Err(format!("invalid role {}", role_code));
+    }
+    let classification = classification.ok_or("missing classification")?;
+    if classification > 255 {
+        return Err(format!("invalid classification {}", classification));
+    }
+    let text = text.ok_or("missing text")?;
+    Ok((
+        role_of_code(role_code as u8),
+        classification as u8,
+        text,
+        keywords,
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Registry and hot swap
 // ---------------------------------------------------------------------------
 
@@ -1650,6 +1802,7 @@ impl ShardManifest {
 pub struct ShardRegistry {
     manifest_epoch: u32,
     shards: Vec<Arc<LoadedShard>>,
+    live_overlays: BTreeMap<u16, LiveOverlay>,
 }
 
 impl ShardRegistry {
@@ -1662,6 +1815,7 @@ impl ShardRegistry {
         Self {
             manifest_epoch,
             shards,
+            live_overlays: BTreeMap::new(),
         }
     }
 
@@ -1672,6 +1826,33 @@ impl ShardRegistry {
 
     pub fn shards(&self) -> &[Arc<LoadedShard>] {
         &self.shards
+    }
+
+    /// Static shards plus every live overlay shard, for query fan-out.
+    pub fn all_shards(&self) -> Vec<Arc<LoadedShard>> {
+        let mut all = self.shards.clone();
+        all.extend(
+            self.live_overlays
+                .values()
+                .map(|overlay| Arc::clone(&overlay.shard)),
+        );
+        all
+    }
+
+    /// Live overlay shards only (sorted by domain id).
+    pub fn live_shards(&self) -> Vec<Arc<LoadedShard>> {
+        self.live_overlays
+            .values()
+            .map(|overlay| Arc::clone(&overlay.shard))
+            .collect()
+    }
+
+    fn static_chunk_count(&self, domain_id: u16) -> u32 {
+        self.shards
+            .iter()
+            .filter(|shard| shard.domain_id() == domain_id)
+            .map(|shard| shard.chunk_count())
+            .fold(0u32, |acc, count| acc.saturating_add(count))
     }
 
     pub fn shard_by_domain(&self, domain_id: u16) -> Option<&Arc<LoadedShard>> {
@@ -1836,13 +2017,209 @@ impl ShardRegistryHandle {
         } else {
             old_epoch.saturating_add(1)
         };
-        let next = ShardRegistry::from_shards(next_epoch, loaded);
+        let mut next = ShardRegistry::from_shards(next_epoch, loaded);
+        next.live_overlays = snapshot.live_overlays.clone();
         let mut guard = match self.inner.write() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
         *guard = Arc::new(next);
         Ok(next_epoch)
+    }
+
+    /// Ingests one fact into `domain_id`'s live overlay shard, preserving all
+    /// static shards and previous live inputs. Returns
+    /// `(new_epoch, first_chunk_id, added_chunks)`.
+    pub fn ingest_live(
+        &self,
+        domain_id: u16,
+        role: SlotRole,
+        classification: u8,
+        text: &str,
+        keywords: &[String],
+        live_dir: Option<&Path>,
+    ) -> Result<(u32, u64, u32), String> {
+        if text.trim().is_empty() {
+            return Err("refusing to ingest empty text".to_string());
+        }
+        let new_input = ShardBuildInput {
+            text: text.to_string(),
+            keywords: keywords.to_vec(),
+            role,
+            access_tier: 0,
+            doc_id: format!("live:{}", domain_id),
+        };
+        loop {
+            let snapshot = self.current();
+            let previous_overlay = snapshot.live_overlays.get(&domain_id);
+            let prev_live_chunks = previous_overlay
+                .map(|overlay| overlay.shard.chunk_count())
+                .unwrap_or(0);
+            let previous_live_epoch = previous_overlay
+                .map(|overlay| overlay.shard.shard_epoch())
+                .unwrap_or(0);
+            let base_offset = snapshot.static_chunk_count(domain_id) as usize;
+            let mut entries: Vec<LiveInput> = previous_overlay
+                .map(|overlay| overlay.inputs.clone())
+                .unwrap_or_default();
+            entries.push(LiveInput {
+                input: new_input.clone(),
+                classification,
+            });
+            let new_epoch = snapshot
+                .current()
+                .max(previous_live_epoch)
+                .saturating_add(1);
+            let docs: Vec<(&ShardBuildInput, u8)> = entries
+                .iter()
+                .map(|entry| (&entry.input, entry.classification))
+                .collect();
+            let (bytes, stats) =
+                build_shard_bytes_classified(domain_id, new_epoch, &docs, base_offset)?;
+            let added_chunks = stats.chunk_count.saturating_sub(prev_live_chunks);
+            if added_chunks == 0 {
+                return Err("ingest produced no indexable chunks".to_string());
+            }
+            let shard = Arc::new(LoadedShard::load_from_bytes(&bytes)?);
+            let first_chunk_id = chunk_id_for(domain_id, base_offset + prev_live_chunks as usize);
+
+            let mut guard = match self.inner.write() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if (**guard).current() != snapshot.current() {
+                continue;
+            }
+            if let Some(dir) = live_dir {
+                fs::create_dir_all(dir)
+                    .map_err(|err| format!("create live_dir {}: {}", dir.display(), err))?;
+                let path = dir.join(live_dir_filename(domain_id));
+                let mut line = encode_live_jsonl_line(role, classification, text, keywords);
+                line.push('\n');
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .map_err(|err| format!("open {}: {}", path.display(), err))?;
+                file.write_all(line.as_bytes())
+                    .map_err(|err| format!("append {}: {}", path.display(), err))?;
+                file.flush()
+                    .map_err(|err| format!("flush {}: {}", path.display(), err))?;
+            }
+            let mut next = (**guard).clone();
+            next.manifest_epoch = new_epoch;
+            next.live_overlays.insert(
+                domain_id,
+                LiveOverlay {
+                    inputs: entries,
+                    shard,
+                },
+            );
+            *guard = Arc::new(next);
+            return Ok((new_epoch, first_chunk_id, added_chunks));
+        }
+    }
+
+    /// Loads every existing `<live_dir>/domain_<id>.jsonl` into live overlays.
+    pub fn load_live_dir(&self, live_dir: &Path) -> Result<(), String> {
+        if !live_dir.is_dir() {
+            return Ok(());
+        }
+        let mut guard = match self.inner.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut next = (**guard).clone();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(live_dir)
+            .map_err(|err| format!("read_dir {}: {}", live_dir.display(), err))?
+        {
+            let entry = entry.map_err(|err| format!("read_dir entry: {}", err))?;
+            paths.push(entry.path());
+        }
+        paths.sort();
+        let mut loaded_any = false;
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            let file_name = match path.file_name().and_then(|name| name.to_str()) {
+                Some(name) => name,
+                None => continue,
+            };
+            let rest = match file_name.strip_prefix("domain_") {
+                Some(rest) => rest,
+                None => continue,
+            };
+            let id_text = match rest.strip_suffix(".jsonl") {
+                Some(id_text) => id_text,
+                None => continue,
+            };
+            let domain_id = match id_text.parse::<u16>() {
+                Ok(domain_id) => domain_id,
+                Err(_) => continue,
+            };
+            let content = fs::read_to_string(&path)
+                .map_err(|err| format!("read live overlay {}: {}", path.display(), err))?;
+            let mut inputs: Vec<LiveInput> = Vec::new();
+            for line in content.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let (role, classification, text, keywords) = match parse_live_jsonl_line(line) {
+                    Ok(parsed) => parsed,
+                    Err(_) => continue,
+                };
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let doc_id = format!("live:{}:{}", domain_id, inputs.len());
+                inputs.push(LiveInput {
+                    input: ShardBuildInput {
+                        text,
+                        keywords,
+                        role,
+                        access_tier: 0,
+                        doc_id,
+                    },
+                    classification,
+                });
+            }
+            if inputs.is_empty() {
+                continue;
+            }
+            let base_offset = next.static_chunk_count(domain_id) as usize;
+            let shard_epoch = next.current().max(1);
+            let docs: Vec<(&ShardBuildInput, u8)> = inputs
+                .iter()
+                .map(|entry| (&entry.input, entry.classification))
+                .collect();
+            let (bytes, stats) =
+                build_shard_bytes_classified(domain_id, shard_epoch, &docs, base_offset)?;
+            if stats.chunk_count == 0 {
+                continue;
+            }
+            let shard = Arc::new(
+                LoadedShard::load_from_bytes(&bytes)
+                    .map_err(|err| format!("live overlay {}: {}", path.display(), err))?,
+            );
+            next.live_overlays.insert(
+                domain_id,
+                LiveOverlay {
+                    inputs,
+                    shard,
+                },
+            );
+            if next.manifest_epoch == 0 {
+                next.manifest_epoch = shard_epoch.max(1);
+            }
+            loaded_any = true;
+        }
+        if loaded_any {
+            *guard = Arc::new(next);
+        }
+        Ok(())
     }
 }
 
@@ -1851,13 +2228,34 @@ impl ShardRegistryHandle {
 // ---------------------------------------------------------------------------
 
 /// L2 server configuration.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerConfig {
     pub bind_addr: String,
     pub worker_threads: usize,
     pub compress_responses: bool,
     pub manifest_path: Option<PathBuf>,
     pub reload_poll_ms: u64,
+    pub auth_token: Option<String>,
+    pub writable: bool,
+    pub live_dir: Option<PathBuf>,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("worker_threads", &self.worker_threads)
+            .field("compress_responses", &self.compress_responses)
+            .field("manifest_path", &self.manifest_path)
+            .field("reload_poll_ms", &self.reload_poll_ms)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("writable", &self.writable)
+            .field("live_dir", &self.live_dir)
+            .finish()
+    }
 }
 
 impl Default for ServerConfig {
@@ -1868,8 +2266,19 @@ impl Default for ServerConfig {
             compress_responses: true,
             manifest_path: None,
             reload_poll_ms: 0,
+            auth_token: None,
+            writable: false,
+            live_dir: None,
         }
     }
+}
+
+/// Immutable per-server policy shared with every connection worker.
+struct ConnectionPolicy {
+    expected_proof: Option<[u8; 32]>,
+    writable: bool,
+    live_dir: Option<PathBuf>,
+    compress: bool,
 }
 
 /// Live server handle returned by [`DatasetServer::start`].
@@ -1930,6 +2339,19 @@ impl DatasetServer {
         if let Some(manifest_path) = config.manifest_path.as_ref() {
             let _ = registry.reload_from_manifest(manifest_path);
         }
+        if let Some(live_dir) = config.live_dir.as_ref() {
+            registry.load_live_dir(live_dir)?;
+        }
+        let expected_proof = config
+            .auth_token
+            .as_deref()
+            .map(auth_proof_for_token);
+        let policy = Arc::new(ConnectionPolicy {
+            expected_proof,
+            writable: config.writable,
+            live_dir: config.live_dir.clone(),
+            compress: config.compress_responses,
+        });
 
         let listener = TcpListener::bind(&config.bind_addr)
             .map_err(|err| format!("bind {}: {}", config.bind_addr, err))?;
@@ -1949,7 +2371,7 @@ impl DatasetServer {
             let worker_registry = registry.clone();
             let worker_stop = Arc::clone(&stop);
             let worker_connections = Arc::clone(&connections);
-            let compress = config.compress_responses;
+            let worker_policy = Arc::clone(&policy);
             workers.push(thread::spawn(move || loop {
                 let stream = {
                     let guard = match receiver.lock() {
@@ -1971,7 +2393,7 @@ impl DatasetServer {
                         guard.push((connection_id, clone));
                     }
                 }
-                serve_connection(stream, &worker_registry, compress);
+                serve_connection(stream, &worker_registry, &worker_policy);
                 if let Ok(mut guard) = worker_connections.lock() {
                     guard.retain(|(id, _stream)| *id != connection_id);
                 }
@@ -2031,11 +2453,127 @@ impl DatasetServer {
 
 static CONNECTION_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn serve_connection(mut stream: TcpStream, registry: &ShardRegistryHandle, compress: bool) {
+fn serve_connection(
+    mut stream: TcpStream,
+    registry: &ShardRegistryHandle,
+    policy: &ConnectionPolicy,
+) {
     let _ = stream.set_nodelay(true);
+    let mut authenticated = policy.expected_proof.is_none();
     while let Ok(frame) = Frame::read_from(&mut stream) {
         let snapshot = registry.current();
-        let response = handle_frame(&frame, &snapshot, compress);
+        let epoch = snapshot.current();
+        let request_id = frame.header.request_id;
+        let response = match frame.header.opcode {
+            Opcode::AuthReq => match AuthReq::decode(&frame.payload) {
+                Ok(request) => {
+                    let accepted = match policy.expected_proof.as_ref() {
+                        None => true,
+                        Some(expected) => constant_time_eq_32(&request.proof, expected),
+                    };
+                    if accepted {
+                        authenticated = true;
+                        let auth_resp = AuthResp { status: 0 };
+                        let mut payload = Vec::with_capacity(1);
+                        if auth_resp.encode(&mut payload).is_err() {
+                            error_frame(500, "auth encode failed", request_id, epoch)
+                        } else {
+                            Frame::new(Opcode::AuthResp, 0, request_id, epoch, payload)
+                                .unwrap_or_else(|_| {
+                                    error_frame(500, "frame payload too large", request_id, epoch)
+                                })
+                        }
+                    } else {
+                        error_frame(
+                            ERR_UNAUTHORIZED,
+                            "invalid auth token",
+                            request_id,
+                            epoch,
+                        )
+                    }
+                }
+                Err(err) => error_frame(
+                    400,
+                    &format!("auth decode: {}", err),
+                    request_id,
+                    epoch,
+                ),
+            },
+            Opcode::IngestReq => {
+                if !authenticated {
+                    error_frame(
+                        ERR_UNAUTHORIZED,
+                        "authentication required",
+                        request_id,
+                        epoch,
+                    )
+                } else if !policy.writable {
+                    error_frame(ERR_READ_ONLY, "server is read-only", request_id, epoch)
+                } else {
+                    match IngestReq::decode(&frame.payload) {
+                        Ok(request) => match registry.ingest_live(
+                            request.domain_id,
+                            request.role,
+                            request.classification,
+                            &request.text,
+                            &request.keywords,
+                            policy.live_dir.as_deref(),
+                        ) {
+                            Ok((new_epoch, chunk_id, added_chunks)) => {
+                                let ingest_resp = IngestResp {
+                                    status: 0,
+                                    shard_epoch: new_epoch,
+                                    chunk_id,
+                                    added_chunks,
+                                };
+                                let mut payload = Vec::with_capacity(17);
+                                if ingest_resp.encode(&mut payload).is_err() {
+                                    error_frame(500, "ingest encode failed", request_id, epoch)
+                                } else {
+                                    Frame::new(
+                                        Opcode::IngestResp,
+                                        FLAG_SHARD_EPOCH_CHANGED,
+                                        request_id,
+                                        new_epoch,
+                                        payload,
+                                    )
+                                    .unwrap_or_else(|_| {
+                                        error_frame(
+                                            500,
+                                            "frame payload too large",
+                                            request_id,
+                                            new_epoch,
+                                        )
+                                    })
+                                }
+                            }
+                            Err(message) => {
+                                error_frame(400, &message, request_id, epoch)
+                            }
+                        },
+                        Err(err) => error_frame(
+                            400,
+                            &format!("ingest decode: {}", err),
+                            request_id,
+                            epoch,
+                        ),
+                    }
+                }
+            }
+            Opcode::PrefetchReq | Opcode::TriggerReq | Opcode::RepackReq => {
+                if !authenticated {
+                    error_frame(
+                        ERR_UNAUTHORIZED,
+                        "authentication required",
+                        request_id,
+                        epoch,
+                    )
+                } else {
+                    handle_frame(&frame, &snapshot, policy.compress)
+                }
+            }
+            _ => handle_frame(&frame, &snapshot, policy.compress),
+        };
         if response.write_to(&mut stream).is_err() {
             break;
         }
@@ -2070,7 +2608,7 @@ fn query_prefetch(registry: &ShardRegistry, request: &PrefetchReq) -> (Vec<WireC
     let max_tier = request.max_classification;
     let mut merged: Vec<WireChunk> = Vec::new();
     let mut total: u32 = 0;
-    for shard in registry.shards() {
+    for shard in registry.all_shards() {
         if !domain_is_selected(&wanted, shard.domain_id()) {
             continue;
         }
@@ -2145,7 +2683,7 @@ fn handle_frame(frame: &Frame, registry: &ShardRegistry, compress: bool) -> Fram
             let max_chunks = request.max_chunks as usize;
             let max_tier = request.max_classification;
             let mut merged: Vec<WireChunk> = Vec::new();
-            for shard in registry.shards() {
+            for shard in registry.all_shards() {
                 if active_domain != 0 && active_domain != shard.domain_id() as u64 {
                     continue;
                 }
@@ -2201,7 +2739,7 @@ fn handle_frame(frame: &Frame, registry: &ShardRegistry, compress: bool) -> Fram
                 .collect();
             let mut merged: Vec<WireChunk> = Vec::new();
             let mut total: u32 = 0;
-            for shard in registry.shards() {
+            for shard in registry.all_shards() {
                 if !domain_is_selected(&wanted, shard.domain_id()) {
                     continue;
                 }
@@ -2416,6 +2954,7 @@ mod tests {
             compress_responses: false,
             manifest_path: None,
             reload_poll_ms: 0,
+            ..ServerConfig::default()
         };
         let server = DatasetServer::start(config, registry.clone()).expect("start server");
         let addr = server.local_addr();

@@ -1310,4 +1310,363 @@ depth: surface
         receiver.shutdown();
         handle.shutdown();
     }
+
+    #[test]
+    fn test_l2_e2e_auth_token_rejects_unauthorized_and_accepts_valid() {
+        let bytes = l2_shard_bytes(
+            L2_PROBE_DOMAIN,
+            1,
+            &[("認証済みサーバーは東京リージョンで稼働している。", "doc-auth")],
+        );
+        let shard = Arc::new(LoadedShard::load_from_bytes(&bytes).expect("load shard"));
+        let registry = ShardRegistryHandle::from_shards(1, vec![shard]);
+        let scfg = ServerConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            compress_responses: false,
+            auth_token: Some("s3cr3t-test-token".to_string()),
+            ..ServerConfig::default()
+        };
+        let handle = DatasetServer::start(scfg, registry).expect("start dataset server");
+        let addr = handle.local_addr().to_string();
+
+        let model = dummy_frozen_minidora();
+        let engine = SwarmEngine::new(&model, None);
+        let cfg = SwarmConfig::default();
+
+        // Unauthenticated client: TCP connects, but RPCs are rejected with 401.
+        let unauth = RepresentativeReceiver::start(ReceiverConfig {
+            addr: addr.clone(),
+            connect_timeout_ms: 200,
+            prefetch_timeout_ms: 300,
+            repack_timeout_ms: 300,
+            ..ReceiverConfig::default()
+        });
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        while !unauth.stats().connected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            unauth.stats().connected,
+            "unauthenticated TCP link should connect before being rejected"
+        );
+        assert_eq!(
+            unauth
+                .prefetch("認証済みサーバー", &[L2_PROBE_DOMAIN], 128)
+                .err(),
+            Some(RemoteFallbackReason::ProtocolError)
+        );
+        let unauth_out = answer_babelea_with_receiver(
+            &engine,
+            "認証済みサーバーはどこで稼働しているか",
+            &[],
+            &unauth as &dyn KnowledgeSource,
+            &[L2_PROBE_DOMAIN],
+            256,
+            3,
+            None,
+            None,
+            None,
+            None,
+            &cfg,
+        );
+        assert!(
+            unauth_out.gated,
+            "unauthenticated client must abstain (U4), got: {}",
+            unauth_out.answer
+        );
+
+        // Wrong token: handshake fails closed and the receiver never comes online.
+        let wrong = RepresentativeReceiver::start(ReceiverConfig {
+            addr: addr.clone(),
+            connect_timeout_ms: 200,
+            prefetch_timeout_ms: 200,
+            repack_timeout_ms: 200,
+            auth_token: Some("wrong-token".to_string()),
+            ..ReceiverConfig::default()
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !wrong.stats().connected,
+            "wrong token must not complete the BBL2 auth handshake"
+        );
+        assert!(wrong
+            .prefetch("認証済みサーバー", &[L2_PROBE_DOMAIN], 128)
+            .is_err());
+        let wrong_out = answer_babelea_with_receiver(
+            &engine,
+            "認証済みサーバーはどこで稼働しているか",
+            &[],
+            &wrong as &dyn KnowledgeSource,
+            &[L2_PROBE_DOMAIN],
+            256,
+            3,
+            None,
+            None,
+            None,
+            None,
+            &cfg,
+        );
+        assert!(
+            wrong_out.gated,
+            "wrong-token client must abstain (U4), got: {}",
+            wrong_out.answer
+        );
+
+        // Matching token: prefetch succeeds and answers accurately.
+        let good = RepresentativeReceiver::start(ReceiverConfig {
+            addr,
+            connect_timeout_ms: 200,
+            prefetch_timeout_ms: 500,
+            repack_timeout_ms: 500,
+            auth_token: Some("s3cr3t-test-token".to_string()),
+            ..ReceiverConfig::default()
+        });
+        let snap = l2_wait_prefetch(
+            &good,
+            "認証済みサーバー",
+            &[L2_PROBE_DOMAIN],
+            256,
+        );
+        assert!(!snap.chunks.is_empty(), "authenticated prefetch must hit");
+        assert!(good.stats().connected);
+        let good_out = answer_babelea_with_receiver(
+            &engine,
+            "認証済みサーバーはどこで稼働しているか",
+            &[],
+            &good as &dyn KnowledgeSource,
+            &[L2_PROBE_DOMAIN],
+            256,
+            3,
+            None,
+            None,
+            None,
+            None,
+            &cfg,
+        );
+        assert!(
+            !good_out.gated,
+            "authenticated client must not abstain: {}",
+            good_out.answer
+        );
+        assert!(
+            good_out.answer.contains("東京"),
+            "authenticated answer must ground on the shard, got: {}",
+            good_out.answer
+        );
+
+        unauth.shutdown();
+        wrong.shutdown();
+        good.shutdown();
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_l2_e2e_writable_live_ingest_and_readonly_rejection() {
+        const LIVE_DOMAIN: u16 = 1;
+        let static_bytes = l2_shard_bytes(
+            LIVE_DOMAIN,
+            1,
+            &[("既存の静的知識は大阪リージョンである。", "doc-static")],
+        );
+        let static_shard =
+            Arc::new(LoadedShard::load_from_bytes(&static_bytes).expect("load static shard"));
+
+        // Default (`writable = false`) server rejects live ingest.
+        let readonly_registry =
+            ShardRegistryHandle::from_shards(1, vec![Arc::clone(&static_shard)]);
+        let readonly_handle = DatasetServer::start(
+            ServerConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                compress_responses: false,
+                ..ServerConfig::default()
+            },
+            readonly_registry,
+        )
+        .expect("start read-only server");
+        let readonly_receiver = RepresentativeReceiver::start(ReceiverConfig {
+            addr: readonly_handle.local_addr().to_string(),
+            connect_timeout_ms: 200,
+            prefetch_timeout_ms: 300,
+            repack_timeout_ms: 300,
+            ..ReceiverConfig::default()
+        });
+        let _ = l2_wait_prefetch(
+            &readonly_receiver,
+            "既存の静的知識は",
+            &[LIVE_DOMAIN],
+            128,
+        );
+        let rejected = readonly_receiver.ingest_remote(
+            LIVE_DOMAIN,
+            SlotRole::CurrentFact,
+            0,
+            "読み取り専用サーバーへ書き込んではならない。",
+            &[],
+        );
+        assert!(
+            rejected.is_err(),
+            "read-only server must reject ingest_remote, got: {rejected:?}"
+        );
+        assert_eq!(rejected.err(), Some(RemoteFallbackReason::ProtocolError));
+        readonly_receiver.shutdown();
+        readonly_handle.shutdown();
+
+        // Writable server accepts live ingest, preserves static shards and bumps epoch.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|delta| delta.as_nanos())
+            .unwrap_or(0);
+        let live_dir = std::env::temp_dir().join(format!(
+            "babelea_live_ingest_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let _ = std::fs::remove_dir_all(&live_dir);
+
+        let registry = ShardRegistryHandle::from_shards(1, vec![Arc::clone(&static_shard)]);
+        let handle = DatasetServer::start(
+            ServerConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                compress_responses: false,
+                writable: true,
+                live_dir: Some(live_dir.clone()),
+                ..ServerConfig::default()
+            },
+            registry,
+        )
+        .expect("start writable server");
+        let receiver = RepresentativeReceiver::start(ReceiverConfig {
+            addr: handle.local_addr().to_string(),
+            connect_timeout_ms: 200,
+            prefetch_timeout_ms: 500,
+            repack_timeout_ms: 500,
+            ..ReceiverConfig::default()
+        });
+        let old_snap = l2_wait_prefetch(
+            &receiver,
+            "既存の静的知識は",
+            &[LIVE_DOMAIN],
+            128,
+        );
+        assert!(
+            old_snap
+                .chunks
+                .iter()
+                .any(|meta| old_snap.chunk_text(meta).contains("大阪")),
+            "static fact must be served before live ingest"
+        );
+        let epoch_before = receiver.last_shard_epoch();
+        let resp = receiver
+            .ingest_remote(
+                LIVE_DOMAIN,
+                SlotRole::CurrentFact,
+                1,
+                "新しく追加された知識は東京リージョンである。",
+                &["東京リージョン".to_string()],
+            )
+            .expect("writable server must accept ingest_remote");
+        assert!(resp.added_chunks >= 1, "ingest must add at least one chunk");
+        assert!(
+            resp.shard_epoch > epoch_before,
+            "ingest must bump shard_epoch"
+        );
+        assert_eq!(receiver.last_shard_epoch(), resp.shard_epoch);
+        assert_ne!(resp.chunk_id, 0);
+
+        // Existing static chunks remain intact alongside the live overlay shard.
+        let snapshot = handle.registry().current();
+        assert_eq!(snapshot.shards().len(), 1);
+        assert_eq!(snapshot.shards()[0].chunk_count(), static_shard.chunk_count());
+        assert!(snapshot.shards()[0]
+            .search_bm25("既存の静的知識", 255, 4, 1000)
+            .1
+            > 0);
+        assert_eq!(snapshot.live_shards().len(), 1);
+
+        let new_snap = l2_wait_prefetch(
+            &receiver,
+            "新しく追加された知識は",
+            &[LIVE_DOMAIN],
+            256,
+        );
+        let has_new = new_snap.chunks.iter().any(|meta| {
+            meta.classification == 1 && new_snap.chunk_text(meta).contains("東京")
+        });
+        assert!(
+            has_new,
+            "live-ingested fact must be immediately served with classification=1"
+        );
+        let old_again = l2_wait_prefetch(
+            &receiver,
+            "既存の静的知識は",
+            &[LIVE_DOMAIN],
+            128,
+        );
+        assert!(
+            old_again
+                .chunks
+                .iter()
+                .any(|meta| old_again.chunk_text(meta).contains("大阪")),
+            "static chunks must remain searchable after live ingest"
+        );
+        let live_file = live_dir.join("domain_1.jsonl");
+        assert!(
+            live_file.is_file(),
+            "live_dir must persist domain_1.jsonl"
+        );
+
+        receiver.shutdown();
+        handle.shutdown();
+
+        // Startup reload restores the persisted live overlay without erasing statics.
+        let reload_registry =
+            ShardRegistryHandle::from_shards(1, vec![Arc::clone(&static_shard)]);
+        let reload_handle = DatasetServer::start(
+            ServerConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                compress_responses: false,
+                live_dir: Some(live_dir.clone()),
+                ..ServerConfig::default()
+            },
+            reload_registry,
+        )
+        .expect("restart server with live_dir");
+        let reload_receiver = RepresentativeReceiver::start(ReceiverConfig {
+            addr: reload_handle.local_addr().to_string(),
+            connect_timeout_ms: 200,
+            prefetch_timeout_ms: 500,
+            repack_timeout_ms: 500,
+            ..ReceiverConfig::default()
+        });
+        let reloaded_snap = l2_wait_prefetch(
+            &reload_receiver,
+            "新しく追加された知識は",
+            &[LIVE_DOMAIN],
+            256,
+        );
+        assert!(
+            reloaded_snap
+                .chunks
+                .iter()
+                .any(|meta| reloaded_snap.chunk_text(meta).contains("東京")),
+            "reloaded live overlay must serve the persisted fact"
+        );
+        let reloaded_old = l2_wait_prefetch(
+            &reload_receiver,
+            "既存の静的知識は",
+            &[LIVE_DOMAIN],
+            128,
+        );
+        assert!(
+            reloaded_old
+                .chunks
+                .iter()
+                .any(|meta| reloaded_old.chunk_text(meta).contains("大阪")),
+            "static chunks must remain intact after live_dir reload"
+        );
+
+        reload_receiver.shutdown();
+        reload_handle.shutdown();
+        let _ = std::fs::remove_dir_all(&live_dir);
+    }
 }

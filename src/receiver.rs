@@ -14,6 +14,7 @@
 //! `std` only, safe Rust, zero external crates.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::Write;
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -22,13 +23,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::exoskeleton::SlotRole;
 use crate::l1_cache::{
     L1CacheSnapshot, L1HotCache, L1SnapshotHandle, DEFAULT_MAX_ARENA_BYTES, DEFAULT_MAX_CHUNKS,
 };
 use crate::net_proto::{
-    ErrorResp, Frame, Opcode, PingPayload, PrefetchReq, PrefetchResp, ProtoError, RepackEvent,
-    RepackReq, RepackResp, TriggerReq, TriggerResp, VocabTriggerId, FLAG_COMPRESSED_RGB_LZSS,
-    FLAG_HIGH_PRIORITY, FLAG_INSUFFICIENT_U4, FLAG_SHARD_EPOCH_CHANGED,
+    auth_proof_for_token, AuthReq, AuthResp, ErrorResp, Frame, IngestReq, IngestResp, Opcode,
+    PingPayload, PrefetchReq, PrefetchResp, ProtoError, RepackEvent, RepackReq, RepackResp,
+    TriggerReq, TriggerResp, VocabTriggerId, FLAG_COMPRESSED_RGB_LZSS, FLAG_HIGH_PRIORITY,
+    FLAG_INSUFFICIENT_U4, FLAG_SHARD_EPOCH_CHANGED,
 };
 use crate::pnrlm4::XorShift64;
 
@@ -71,7 +74,7 @@ impl CircuitState {
 }
 
 /// Tunables for [`RepresentativeReceiver`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ReceiverConfig {
     pub addr: String,
     pub connect_timeout_ms: u64,
@@ -89,6 +92,34 @@ pub struct ReceiverConfig {
     pub max_prefetch_chunks: u16,
     pub max_trigger_chunks: u8,
     pub compress: bool,
+    pub auth_token: Option<String>,
+}
+
+impl fmt::Debug for ReceiverConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReceiverConfig")
+            .field("addr", &self.addr)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("prefetch_timeout_ms", &self.prefetch_timeout_ms)
+            .field("repack_timeout_ms", &self.repack_timeout_ms)
+            .field("max_inflight", &self.max_inflight)
+            .field("high_queue_cap", &self.high_queue_cap)
+            .field("trigger_queue_cap", &self.trigger_queue_cap)
+            .field("cb_failure_threshold", &self.cb_failure_threshold)
+            .field("cb_half_open_ms", &self.cb_half_open_ms)
+            .field("keepalive_ms", &self.keepalive_ms)
+            .field("max_cache_bytes", &self.max_cache_bytes)
+            .field("max_cache_chunks", &self.max_cache_chunks)
+            .field("max_classification", &self.max_classification)
+            .field("max_prefetch_chunks", &self.max_prefetch_chunks)
+            .field("max_trigger_chunks", &self.max_trigger_chunks)
+            .field("compress", &self.compress)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for ReceiverConfig {
@@ -110,8 +141,18 @@ impl Default for ReceiverConfig {
             max_prefetch_chunks: 16,
             max_trigger_chunks: 4,
             compress: true,
+            auth_token: None,
         }
     }
+}
+
+/// Lightweight read-only receiver statistics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiverStats {
+    pub shard_epoch: u32,
+    pub l1_chunks: usize,
+    pub l1_arena_bytes: usize,
+    pub connected: bool,
 }
 
 /// Local or remote supplier of L1 snapshots.
@@ -209,6 +250,12 @@ struct WaitSlot {
     outcome: Option<Result<Arc<L1CacheSnapshot>, RemoteFallbackReason>>,
 }
 
+/// One in-flight live ingest request and its eventual outcome.
+struct IngestWaitSlot {
+    done: bool,
+    outcome: Option<Result<IngestResp, RemoteFallbackReason>>,
+}
+
 /// Hot cache plus its published snapshot handle, kept behind one lock so that
 /// a mutation and its publication are never observed apart.
 struct CacheCore {
@@ -243,6 +290,8 @@ struct Shared {
     cache: Mutex<CacheCore>,
     waiters: Mutex<HashMap<u64, WaitSlot>>,
     waiters_cv: Condvar,
+    ingest_waiters: Mutex<HashMap<u64, IngestWaitSlot>>,
+    ingest_cv: Condvar,
     conn: Mutex<Option<TcpStream>>,
     conn_cv: Condvar,
     ctrl: Mutex<Option<TcpStream>>,
@@ -337,7 +386,7 @@ impl Shared {
     fn apply_epoch(&self, epoch: u32) {
         self.last_epoch.store(epoch, Ordering::Release);
         let mut core = self.cache.lock().unwrap();
-        core.hot.purge_stale_epoch(epoch);
+        core.commit(|hot| hot.purge_stale_epoch(epoch));
     }
 
     fn reserve_waiter(&self, request_id: u64) -> bool {
@@ -399,6 +448,131 @@ impl Shared {
         }
         drop(waiters);
         self.waiters_cv.notify_all();
+        let mut ingests = self.ingest_waiters.lock().unwrap();
+        for slot in ingests.values_mut() {
+            if !slot.done {
+                slot.done = true;
+                slot.outcome = Some(Err(reason));
+            }
+        }
+        drop(ingests);
+        self.ingest_cv.notify_all();
+    }
+
+    fn reserve_ingest_waiter(&self, request_id: u64) -> bool {
+        let limit = self.config.max_inflight.max(1) as u32;
+        loop {
+            let current = self.inflight.load(Ordering::Acquire);
+            if current >= limit {
+                return false;
+            }
+            if self
+                .inflight
+                .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        let mut waiters = self.ingest_waiters.lock().unwrap();
+        waiters.insert(
+            request_id,
+            IngestWaitSlot {
+                done: false,
+                outcome: None,
+            },
+        );
+        true
+    }
+
+    fn discard_ingest_waiter(&self, request_id: u64) {
+        let mut waiters = self.ingest_waiters.lock().unwrap();
+        if waiters.remove(&request_id).is_some() {
+            self.inflight.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn complete_ingest(&self, request_id: u64, outcome: Result<IngestResp, RemoteFallbackReason>) {
+        let mut waiters = self.ingest_waiters.lock().unwrap();
+        if let Some(slot) = waiters.get_mut(&request_id) {
+            if !slot.done {
+                slot.done = true;
+                slot.outcome = Some(outcome);
+            }
+        }
+        drop(waiters);
+        self.ingest_cv.notify_all();
+    }
+
+    fn wait_for_ingest(
+        &self,
+        request_id: u64,
+        timeout: Duration,
+    ) -> Result<IngestResp, RemoteFallbackReason> {
+        let deadline = Instant::now() + timeout;
+        let mut waiters = self.ingest_waiters.lock().unwrap();
+        loop {
+            let done = match waiters.get(&request_id) {
+                Some(slot) => slot.done,
+                None => return Err(RemoteFallbackReason::IoDisconnected),
+            };
+            if done {
+                let slot = match waiters.remove(&request_id) {
+                    Some(slot) => slot,
+                    None => return Err(RemoteFallbackReason::ProtocolError),
+                };
+                self.inflight.fetch_sub(1, Ordering::AcqRel);
+                return match slot.outcome {
+                    Some(outcome) => outcome,
+                    None => Err(RemoteFallbackReason::ProtocolError),
+                };
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                waiters.remove(&request_id);
+                self.inflight.fetch_sub(1, Ordering::AcqRel);
+                return Err(RemoteFallbackReason::Timeout);
+            }
+            let (next, _) = self
+                .ingest_cv
+                .wait_timeout(waiters, deadline - now)
+                .unwrap();
+            waiters = next;
+        }
+    }
+
+    fn submit_ingest(
+        &self,
+        frame: Frame,
+        request_id: u64,
+        timeout: Duration,
+    ) -> Result<IngestResp, RemoteFallbackReason> {
+        if !self.reserve_ingest_waiter(request_id) {
+            return Err(RemoteFallbackReason::ProtocolError);
+        }
+        if self
+            .high_tx
+            .try_send(Outgoing { frame, request_id })
+            .is_err()
+        {
+            self.discard_ingest_waiter(request_id);
+            return Err(RemoteFallbackReason::ProtocolError);
+        }
+        let result = self.wait_for_ingest(request_id, timeout);
+        match &result {
+            Ok(_) => self.record_success(),
+            Err(reason) => {
+                if matches!(
+                    reason,
+                    RemoteFallbackReason::ZeroHits | RemoteFallbackReason::InsufficientEvidence
+                ) {
+                    self.record_success();
+                } else {
+                    self.record_failure();
+                }
+            }
+        }
+        result
     }
 
     fn wait_for(
@@ -547,8 +721,40 @@ fn connect_link(shared: &Shared) -> Result<Link, ()> {
     let timeout = Duration::from_millis(shared.config.connect_timeout_ms.max(1));
     let mut addrs = shared.config.addr.to_socket_addrs().map_err(|_| ())?;
     let addr = addrs.next().ok_or(())?;
-    let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|_| ())?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|_| ())?;
     stream.set_nodelay(true).map_err(|_| ())?;
+    if let Some(token) = shared.config.auth_token.as_deref() {
+        let request = AuthReq {
+            proof: auth_proof_for_token(token),
+        };
+        let mut payload = Vec::with_capacity(32);
+        request.encode(&mut payload).map_err(|_| ())?;
+        let request_id = shared.next_request_id();
+        let frame = Frame::new(
+            Opcode::AuthReq,
+            0,
+            request_id,
+            shared.epoch(),
+            payload,
+        )
+        .map_err(|_| ())?;
+        stream.set_read_timeout(Some(timeout)).map_err(|_| ())?;
+        stream.set_write_timeout(Some(timeout)).map_err(|_| ())?;
+        frame.write_to(&mut stream).map_err(|_| ())?;
+        stream.flush().map_err(|_| ())?;
+        let response = Frame::read_from(&mut stream).map_err(|_| ())?;
+        match response.header.opcode {
+            Opcode::AuthResp => {
+                let auth_resp = AuthResp::decode(&response.payload).map_err(|_| ())?;
+                if auth_resp.status != 0 {
+                    return Err(());
+                }
+            }
+            _ => return Err(()),
+        }
+        stream.set_read_timeout(None).map_err(|_| ())?;
+        stream.set_write_timeout(None).map_err(|_| ())?;
+    }
     let reader = stream.try_clone().map_err(|_| ())?;
     let ctrl = stream.try_clone().map_err(|_| ())?;
     Ok(Link {
@@ -633,7 +839,23 @@ fn handle_frame(shared: &Shared, frame: Frame) {
         Opcode::ErrorResp => {
             let _ = ErrorResp::decode(&frame.payload);
             shared.complete(request_id, Err(RemoteFallbackReason::ProtocolError));
+            shared.complete_ingest(request_id, Err(RemoteFallbackReason::ProtocolError));
         }
+        Opcode::IngestResp => match IngestResp::decode(&frame.payload) {
+            Ok(resp) => {
+                if resp.status != 0 {
+                    shared.complete_ingest(request_id, Err(RemoteFallbackReason::ProtocolError));
+                } else {
+                    if resp.shard_epoch > 0 {
+                        shared.apply_epoch(resp.shard_epoch);
+                    }
+                    shared.complete_ingest(request_id, Ok(resp));
+                }
+            }
+            Err(err) => {
+                shared.complete_ingest(request_id, Err(map_proto_error(&err)));
+            }
+        },
         Opcode::Pong => {
             let _ = PingPayload::decode(&frame.payload);
         }
@@ -676,6 +898,7 @@ fn write_outgoing(shared: &Shared, outgoing: Outgoing) {
     };
     if outcome.is_err() {
         shared.complete(request_id, Err(RemoteFallbackReason::IoDisconnected));
+        shared.complete_ingest(request_id, Err(RemoteFallbackReason::IoDisconnected));
         shared.mark_disconnected();
     }
 }
@@ -811,6 +1034,8 @@ impl RepresentativeReceiver {
             cache: Mutex::new(CacheCore { hot, handle }),
             waiters: Mutex::new(HashMap::new()),
             waiters_cv: Condvar::new(),
+            ingest_waiters: Mutex::new(HashMap::new()),
+            ingest_cv: Condvar::new(),
             conn: Mutex::new(None),
             conn_cv: Condvar::new(),
             ctrl: Mutex::new(None),
@@ -843,6 +1068,61 @@ impl RepresentativeReceiver {
 
     pub fn last_shard_epoch(&self) -> u32 {
         self.inner.epoch()
+    }
+
+    /// Snapshot of epoch, L1 cache occupancy and link health.
+    pub fn stats(&self) -> ReceiverStats {
+        let shared = &self.inner;
+        let snapshot = {
+            let core = shared.cache.lock().unwrap();
+            core.handle.current()
+        };
+        ReceiverStats {
+            shard_epoch: shared.epoch(),
+            l1_chunks: snapshot.chunks.len(),
+            l1_arena_bytes: snapshot.rgb_arena.len().saturating_mul(3),
+            connected: shared.is_online(),
+        }
+    }
+
+    /// Pushes one live fact into the remote knowledge server.
+    pub fn ingest_remote(
+        &self,
+        domain_id: u16,
+        role: SlotRole,
+        classification: u8,
+        text: &str,
+        keywords: &[String],
+    ) -> Result<IngestResp, RemoteFallbackReason> {
+        let shared = &self.inner;
+        if !shared.ready() {
+            return Err(RemoteFallbackReason::IoDisconnected);
+        }
+        if !shared.allow_request() {
+            return Err(RemoteFallbackReason::CircuitOpen);
+        }
+        let request = IngestReq {
+            domain_id,
+            role,
+            classification,
+            text: text.to_owned(),
+            keywords: keywords.to_vec(),
+        };
+        let mut payload = Vec::with_capacity(48 + text.len() + keywords.len() * 16);
+        request
+            .encode(&mut payload)
+            .map_err(|_| RemoteFallbackReason::ProtocolError)?;
+        let request_id = shared.next_request_id();
+        let frame = Frame::new(
+            Opcode::IngestReq,
+            shared.request_flags(),
+            request_id,
+            shared.epoch(),
+            payload,
+        )
+        .map_err(|_| RemoteFallbackReason::ProtocolError)?;
+        let timeout = Duration::from_millis(shared.config.repack_timeout_ms.max(1));
+        shared.submit_ingest(frame, request_id, timeout)
     }
 
     /// Stops every background thread and closes the connection.
